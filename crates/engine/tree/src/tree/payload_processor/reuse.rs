@@ -234,20 +234,13 @@ impl<T: EvmTypes> PrewarmResults<T> {
                 return Ok(Err(ReuseMiss::Missing))
             }
         };
-        let rebased = match tx.validate(db) {
-            Ok(Some(rebased)) => rebased,
+        match tx.validate_and_rebase(db, &self.predicted, index) {
+            Ok(true) => Ok(Ok(tx.result)),
             result => {
                 *slot = ResultSlot::Ready(tx);
-                return result.map(|_| Err(ReuseMiss::Stale))
+                result.map(|_| Err(ReuseMiss::Stale))
             }
-        };
-        // The result stays published as the prediction of this transaction's writes.
-        if rebased {
-            // Later transactions read the rebased balances.
-            self.predicted.publish_accounts(index, &tx.result.pending_state);
-            self.predicted.generation.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Ok(tx.result))
     }
 }
 
@@ -277,11 +270,16 @@ struct BeneficiaryCredit {
 }
 
 impl<T: EvmTypes> PrewarmedTx<T> {
-    /// Validates recorded reads, then applies balance changes to the current state.
-    fn validate<DB: DynDatabase + ?Sized>(&mut self, db: &mut DB) -> DbResult<Option<bool>> {
+    /// Validates recorded reads before applying or publishing any rebased balances.
+    fn validate_and_rebase<DB: DynDatabase + ?Sized>(
+        &mut self,
+        db: &mut DB,
+        predicted: &PredictedState,
+        index: usize,
+    ) -> DbResult<bool> {
         for read in &self.reads.storage {
             if db.get_storage(&read.address, &read.slot)? != read.value {
-                return Ok(None)
+                return Ok(false)
             }
         }
         let mut rebased = Vec::new();
@@ -290,24 +288,21 @@ impl<T: EvmTypes> PrewarmedTx<T> {
             match read.compare(current.as_ref()) {
                 AccountMatch::Same => {}
                 AccountMatch::Rebase { speculative, current } => {
-                    if let Some(account) = self
-                        .result
-                        .pending_state
-                        .account_changes()
-                        .find(|a| a.address == read.address)
+                    if let Some(account) =
+                        self.result.pending_state.account_changes_for(&read.address)
                     {
                         // Replacing metadata must not erase creation, destruction or storage-wipe
                         // flags.
                         if account.created || account.selfdestructed || account.storage.wiped {
-                            return Ok(None)
+                            return Ok(false)
                         }
-                        let Some(mut info) = account.current.cloned() else { return Ok(None) };
+                        let Some(mut info) = account.current.cloned() else { return Ok(false) };
                         let Some(balance) = info
                             .balance
                             .checked_add(current)
                             .and_then(|b| b.checked_sub(speculative))
                         else {
-                            return Ok(None)
+                            return Ok(false)
                         };
                         info.balance = balance;
                         let mut original = account.original.cloned();
@@ -317,18 +312,20 @@ impl<T: EvmTypes> PrewarmedTx<T> {
                         rebased.push((read.address, original, Some(info)));
                     }
                 }
-                AccountMatch::Differs => return Ok(None),
+                AccountMatch::Differs => return Ok(false),
             }
         }
         if let Some(credit) = &self.credit {
-            let Some(original) = db.get_account(&credit.beneficiary)? else { return Ok(None) };
+            let Some(original) = db.get_account(&credit.beneficiary)? else { return Ok(false) };
             let mut current = original.clone();
-            let Some(balance) = current.balance.checked_add(credit.amount) else { return Ok(None) };
+            let Some(balance) = current.balance.checked_add(credit.amount) else {
+                return Ok(false)
+            };
             current.balance = balance;
             // Execution touches the beneficiary even for a zero credit, which deletes it if it is
             // empty (EIP-161). Detached state cannot express that, so execute normally.
             if current.is_empty() {
-                return Ok(None)
+                return Ok(false)
             }
             // The synthetic beneficiary was not observed. Preserve its current canonical cache
             // value when committing the detached result's loaded-but-unchanged entries.
@@ -336,11 +333,25 @@ impl<T: EvmTypes> PrewarmedTx<T> {
             rebased.push((POOL_BENEFICIARY, synthetic.clone(), synthetic));
             rebased.push((credit.beneficiary, Some(original), Some(current)));
         }
-        let changed = !rebased.is_empty();
-        for (address, original, current) in rebased {
-            self.result.pending_state.insert_account(address, original, current);
+        if !rebased.is_empty() {
+            // The slot already published the full write set. Rebasing leaves storage and
+            // bytecode untouched, including on accounts whose balances changed.
+            let state = &mut self.result.pending_state;
+            for (address, original, current) in rebased {
+                state.insert_account(address, original, current);
+                if let Some(account) = state.account_changes_for(&address) &&
+                    account.is_changed()
+                {
+                    write(
+                        &mut predicted.accounts.entry(address).or_default(),
+                        index,
+                        Some(account.current.map(without_code)),
+                    );
+                }
+            }
+            predicted.generation.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Some(changed))
+        Ok(true)
     }
 }
 
@@ -584,11 +595,6 @@ impl PredictedState {
         self.update(index, state.account_changes(), true);
     }
 
-    /// Republishes rebased account balances.
-    fn publish_accounts(&self, index: usize, state: &PendingState) {
-        self.update(index, state.account_changes(), true);
-    }
-
     /// Retracts the transaction's predicted writes.
     fn retract(&self, index: usize, state: &PendingState) {
         self.update(index, state.account_changes(), false);
@@ -716,11 +722,7 @@ impl<T: EvmTypes> PoolResults<T> {
 
         // The beneficiary was only loaded to credit fees, which are credited to the actual
         // beneficiary instead. Crediting fees always loads and touches it, even for zero fees.
-        let Some(beneficiary) = result
-            .pending_state
-            .account_changes()
-            .find(|account| account.address == POOL_BENEFICIARY)
-        else {
+        let Some(beneficiary) = result.pending_state.account_changes_for(&POOL_BENEFICIARY) else {
             return false
         };
         // A zero fee can leave an empty beneficiary that EIP-161 clears during finalization.
@@ -1888,5 +1890,42 @@ mod tests {
         let mut balances = BalanceTracker { read_failed: true, ..Default::default() };
         let tx = tx(1, 0, NOOP, 0);
         assert!(reads.finish(&mut balances, SpeculativeTx::new(tx.signer(), tx.inner())).is_err());
+    }
+
+    #[reth_concurrency::test]
+    fn publishes_rebased_balances_without_changing_storage_predictions() {
+        let txs = [tx(1, 0, COUNTER, 2), tx(2, 0, COUNTER, 1)];
+        let prewarm = Prewarm::new(&txs, &[0, 1]);
+        let predictions = prewarm.results.predicted();
+        let mut db = parent_state();
+        let mut counter = DynDatabase::get_account(&mut db, &COUNTER).unwrap().unwrap();
+        counter.balance += U256::from(5);
+        db.insert_account_info(&COUNTER, counter);
+        let result = prewarm.results.take_valid(0, &mut db).unwrap().unwrap();
+        assert_eq!(predictions.generation(), 1);
+        assert_eq!(predictions.account(COUNTER, 0), None);
+        let rebased = result.pending_state.account_info(&COUNTER).unwrap();
+        assert_eq!(rebased.balance, U256::from(19));
+        assert_eq!(predictions.account(COUNTER, 1), Some(Some(without_code(rebased))));
+        assert_eq!(predictions.storage(COUNTER, U256::ZERO, 1), Some(U256::from(1)));
+        assert_eq!(predictions.storage(COUNTER, U256::ZERO, 2), Some(U256::from(2)));
+    }
+
+    #[reth_concurrency::test]
+    fn publishes_only_the_actual_pool_credit() {
+        let txs = [tx(1, 0, COUNTER, 0)];
+        let results = Results::new(1);
+        let seeds =
+            PoolSeeds::new(Arc::new(pool_results(&txs)), BENEFICIARY, BlockEnvFields::default());
+        results.seed(0, txs[0].tx_hash(), &seeds).unwrap();
+        let predicted = results.predicted();
+        assert_eq!(predicted.account(BENEFICIARY, 1), None);
+        let mut db = parent_state();
+        let result = results.take_valid(0, &mut db).unwrap().unwrap();
+        let actual = result.pending_state.account_info(&BENEFICIARY).unwrap();
+        assert!(actual.balance > U256::from(1));
+        assert_eq!(predicted.account(BENEFICIARY, 1), Some(Some(without_code(actual))));
+        assert_eq!(predicted.account(POOL_BENEFICIARY, 1), None);
+        assert_eq!(predicted.storage(COUNTER, U256::ZERO, 1), Some(U256::from(1)));
     }
 }
