@@ -6,7 +6,7 @@ use core::{num::NonZeroUsize, time::Duration};
 /// Triggers persistence when the number of canonical blocks in memory exceeds this threshold.
 pub const DEFAULT_PERSISTENCE_THRESHOLD: u64 = 50;
 
-/// Number of persisted blocks whose state/trie writes are masked by an in-memory suffix.
+/// Maximum number of persisted blocks whose state/trie writes are masked by an in-memory suffix.
 pub const DEFAULT_NUM_STATE_MASKING_BLOCKS: u64 = 30;
 
 /// The engine stalls API processing when this many blocks are awaiting persistence beyond the
@@ -116,8 +116,8 @@ pub struct TreeConfig {
     /// Maximum number of blocks to be kept only in memory without triggering
     /// persistence.
     persistence_threshold: u64,
-    /// Number of persisted blocks whose state/trie writes are masked instead of being durably
-    /// written in the current cycle.
+    /// Maximum number of persisted blocks whose state/trie writes are masked instead of being
+    /// durably written in the current cycle.
     num_state_masking_blocks: u64,
     /// How close to the canonical head we persist blocks. Represents the ideal
     /// number of most recent blocks to keep in memory for quick access and reorgs.
@@ -387,7 +387,8 @@ impl TreeConfig {
         self.persistence_threshold
     }
 
-    /// Return the number of persisted blocks whose state/trie writes are masked.
+    /// Return the maximum number of persisted blocks whose state/trie writes are masked.
+    /// A lagging writer may shorten the suffix to balance successive saves.
     pub const fn num_state_masking_blocks(&self) -> u64 {
         self.num_state_masking_blocks
     }

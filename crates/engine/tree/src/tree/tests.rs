@@ -1744,6 +1744,33 @@ fn threshold_persistence_uses_canonical_in_memory_chain_length() {
 }
 
 #[reth_concurrency::test]
+fn balance_state_writes_when_persistence_falls_behind() {
+    let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..24).collect();
+    let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+    harness.tree.config = TreeConfig::default()
+        .with_num_state_masking_blocks(0)
+        .with_persistence_threshold(10)
+        .with_memory_block_buffer_target(1)
+        .with_persistence_backpressure_threshold(20)
+        .with_num_state_masking_blocks(6);
+    // The database target stays at 22. A gap of 11 would normally flush five blocks,
+    // but a steady writer can flush seven now and keep four masked instead.
+    for (state, tip, expected) in [(11, 17, 18), (12, 18, 16), (8, 14, 16), (11, 11, 16)] {
+        harness.tree.persistence_state.last_state_trie_persisted_block =
+            blocks[state].recovered_block().num_hash();
+        harness.tree.persistence_state.last_persisted_block =
+            blocks[tip].recovered_block().num_hash();
+        let input = harness.tree.get_save_blocks_input(PersistTarget::Threshold).unwrap();
+        assert_eq!(input.new_db_tip(), 22);
+        assert_eq!(input.new_partial_state_trie(), expected);
+        assert_eq!(input.state_trie_masking_blocks().len() as u64, 22 - expected);
+        let shutdown = harness.tree.get_save_blocks_input(PersistTarget::Head).unwrap();
+        assert_eq!(shutdown.new_partial_state_trie(), 23);
+        assert_eq!(shutdown.new_db_tip(), 23);
+    }
+}
+
+#[reth_concurrency::test]
 fn test_threshold_persistence_with_state_masking_blocks() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..9).collect();

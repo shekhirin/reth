@@ -308,9 +308,19 @@ where
                     return None
                 }
 
-                let new_partial_state_trie = new_db_tip
-                    .saturating_sub(self.config.num_state_masking_blocks())
-                    .max(prev_partial_state_trie);
+                let mask = self.config.num_state_masking_blocks();
+                let pressure = self.config.persistence_backpressure_threshold();
+                let gap = new_db_tip.saturating_sub(prev_partial_state_trie);
+                // Under sustained load a short save leaves a large batch for its successor
+                // with little room to execute before backpressure. Move some state writes
+                // forward so two saves share the unmasked part of the window evenly.
+                let keep = if prev_db_tip > prev_partial_state_trie && gap > pressure / 2 {
+                    mask.min(gap.saturating_sub(pressure.saturating_sub(mask) / 2))
+                } else {
+                    mask
+                };
+                let new_partial_state_trie =
+                    new_db_tip.saturating_sub(keep).max(prev_partial_state_trie);
                 (new_db_tip, new_partial_state_trie)
             }
         };
