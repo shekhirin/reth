@@ -1906,17 +1906,18 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    #[cfg(target_os = "linux")]
     fn writeback_preserves_transaction_boundaries() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
         tx.put::<CanonicalHeaders>(1, B256::ZERO).expect(ERROR_PUT);
-        tx.start_writeback().unwrap();
+        tx.writeback_task().unwrap()().unwrap();
         tx.abort();
         assert_eq!(db.tx().unwrap().get::<CanonicalHeaders>(1).unwrap(), None);
 
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
         tx.put::<CanonicalHeaders>(1, B256::ZERO).expect(ERROR_PUT);
-        tx.start_writeback().unwrap();
+        tx.writeback_task().unwrap()().unwrap();
         tx.put::<CanonicalHeaders>(2, B256::ZERO).expect(ERROR_PUT);
         tx.commit_durable().expect(ERROR_COMMIT);
         let reader = db.tx().unwrap();

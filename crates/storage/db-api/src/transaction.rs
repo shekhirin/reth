@@ -80,11 +80,11 @@ pub trait DbTxMut: Send {
         + DbCursorRO<T>
         + Send;
 
-    /// Hint that dirty data pages can start writeback while more changes are prepared.
-    /// This neither commits the transaction nor replaces the usual durability barrier.
-    /// Backends without asynchronous writeback may ignore the hint.
-    fn start_writeback(&self) -> Result<(), DatabaseError> {
-        Ok(())
+    /// Returns a task to submit dirty pages for writeback while preparing more changes.
+    /// Run it at most once and join before committing. It does not commit or replace a
+    /// durability barrier. Backends without asynchronous writeback return `None`.
+    fn writeback_task(&self) -> Option<Box<dyn FnOnce() -> Result<(), DatabaseError> + Send>> {
+        None
     }
 
     /// Put value to database
