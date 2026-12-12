@@ -6,6 +6,9 @@
 //! the prewarm result instead of executing the transaction again. Missing or stale results fall
 //! back to normal execution, which never waits for prewarming.
 //!
+//! The sender nonce may be predicted from the signed transaction when earlier writes have not
+//! arrived yet. This prediction is recorded and checked like any other account read.
+//!
 //! Most conflicts between transactions are balance changes, such as fee credits to the block
 //! beneficiary or value transfers to popular contracts. A transaction that never observes an
 //! account's balance produces the same result for any balance, apart from the balance itself, so
@@ -840,23 +843,30 @@ pub(crate) struct RecordingHandle(Rc<RefCell<RecordingState>>);
 struct RecordingState {
     reads: Option<ReadSet>,
     predicted: Option<(Arc<PredictedState>, usize)>,
+    sender_nonce: Option<(Address, u64)>,
 }
 
 impl RecordingHandle {
-    /// Begins recording against earlier predicted writes, or just the parent state.
-    pub(super) fn start(&self, predicted: Option<(Arc<PredictedState>, usize)>) {
-        *self.0.borrow_mut() = RecordingState { reads: Some(ReadSet::default()), predicted };
+    /// Begins recording against earlier predicted writes and the caller's required nonce.
+    pub(super) fn start(&self, predicted: Arc<PredictedState>, index: usize, tx: &SpeculativeTx) {
+        *self.0.borrow_mut() = RecordingState {
+            reads: Some(ReadSet::default()),
+            predicted: Some((predicted, index)),
+            sender_nonce: (index > 0 && tx.nonce != u64::MAX).then_some((tx.caller, tx.nonce)),
+        };
     }
 
     /// Begins recording a pool transaction against its parent state.
     pub(crate) fn start_recording_inner(&self) {
-        self.start(None);
+        *self.0.borrow_mut() =
+            RecordingState { reads: Some(ReadSet::default()), ..Default::default() };
     }
 
     /// Stops recording and returns the transaction's reads.
     pub(crate) fn take_reads(&self) -> Option<ReadSet> {
         let mut state = self.0.borrow_mut();
         state.predicted = None;
+        state.sender_nonce = None;
         state.reads.take()
     }
 }
@@ -880,10 +890,20 @@ impl<DB: Database> Database for RecordingDb<DB> {
         let predicted =
             state.predicted.as_ref().and_then(|(state, index)| state.account(*address, *index));
         let is_predicted = predicted.is_some();
-        let account = match predicted {
+        let mut account = match predicted {
             Some(account) => account,
             None => self.inner.get_account(address)?,
         };
+        // A later transaction from the same sender can start before its predecessor.
+        // Adjust only this local copy, before recording it: validation still requires the
+        // actual account to have this nonce when execution reaches the transaction.
+        if let Some((sender, nonce)) = state.sender_nonce &&
+            sender == *address &&
+            let Some(info) = &mut account &&
+            info.nonce < nonce
+        {
+            info.nonce = nonce;
+        }
         if let Some(reads) = &mut state.reads {
             reads.accounts.push(AccountRead {
                 address: *address,
@@ -1321,7 +1341,7 @@ mod tests {
             let tx_env = EthEvmConfig::mainnet().tx_env(tx.clone());
             let speculative = SpeculativeTx::new(tx.signer(), tx.inner());
             drop(self.evm.take_state_cache());
-            self.recording.start(Some((Arc::clone(self.results.predicted()), index)));
+            self.recording.start(Arc::clone(self.results.predicted()), index, &speculative);
             let result = Evm::transact_with_inspector(
                 &mut self.evm,
                 &tx_env,
@@ -1579,9 +1599,39 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn rejects_stale_callers() {
+    fn predicts_a_later_sender_nonce_but_requires_it_at_commit() {
         let txs = [tx(1, 0, sender(2), 1), tx(1, 1, sender(3), 1)];
+        let prewarm = Prewarm::new(&txs, &[1]);
+        // The parent still has nonce zero. The prediction cannot authorize a nonce gap.
+        assert_eq!(
+            prewarm.results.take_valid(1, &mut parent_state()).unwrap().map(drop),
+            Err(ReuseMiss::Stale)
+        );
+        // The preceding transfer moves the actual nonce to one and reduces the balance.
+        assert_eq!(reuse_in(&txs, &[1], false), [Err(ReuseMiss::Missing), Ok(())]);
+    }
+
+    #[reth_concurrency::test]
+    fn rejects_a_predicted_nonce_when_another_read_changes() {
+        let txs = [tx(1, 0, COUNTER, 1), tx(1, 1, COUNTER, 1)];
         assert_eq!(reuse_in(&txs, &[1], false), [Err(ReuseMiss::Missing), Err(ReuseMiss::Stale)]);
+    }
+
+    #[reth_concurrency::test]
+    fn out_of_order_sender_chains_match_sequential_execution() {
+        let destinations = [sender(2), COUNTER, NOOP];
+        for first in destinations {
+            for second in destinations {
+                for third in destinations {
+                    let txs = [tx(1, 0, first, 1), tx(1, 1, second, 2), tx(1, 2, third, 3)];
+                    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]
+                    {
+                        // Compare receipts, bundle state and the state root hook's changes.
+                        reuse_in(&txs, &order, false);
+                    }
+                }
+            }
+        }
     }
 
     #[reth_concurrency::test]

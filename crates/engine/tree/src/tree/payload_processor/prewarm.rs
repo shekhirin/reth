@@ -411,7 +411,7 @@ where
                 // Clear evm2's read-through overlay so every read reaches the recording database
                 // and sees the latest prediction. The provider retains the shared warm cache.
                 drop(evm.take_state_cache());
-                state.recording.start(Some((Arc::clone(results.predicted()), index)));
+                state.recording.start(Arc::clone(results.predicted()), index, &speculative);
                 let res = evm
                     .transact_with_inspector(&tx_env, BalanceTracker::new(state.recording.clone()));
                 let reads = state.recording.take_reads();
