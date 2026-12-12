@@ -26,7 +26,9 @@ use reth_primitives_traits::{SealedBlock, SealedHeader};
 #[cfg(feature = "std")]
 use alloy_consensus::Transaction;
 #[cfg(feature = "std")]
-use alloy_eips::Decodable2718;
+use alloy_eips::{eip2718::Eip2718Result, Decodable2718};
+#[cfg(feature = "std")]
+use alloy_primitives::keccak256;
 #[cfg(feature = "std")]
 use alloy_rpc_types_engine::ExecutionData;
 #[cfg(feature = "std")]
@@ -574,7 +576,7 @@ where
         let txs = payload.payload.transactions().clone();
         let sender_recovery_cache = self.sender_recovery_cache.clone();
         let convert = move |tx: Bytes| {
-            let tx = TransactionSigned::decode_2718_exact(tx.as_ref()).map_err(AnyError::new)?;
+            let tx = decode_payload_transaction(&tx).map_err(AnyError::new)?;
             let signer = if let Some(cache) = &sender_recovery_cache {
                 cache.recover(&tx)
             } else {
@@ -588,6 +590,16 @@ where
     }
 }
 
+/// Cache the transaction hash without allocating and re-encoding the signed envelope.
+#[cfg(feature = "std")]
+fn decode_payload_transaction(raw: &[u8]) -> Eip2718Result<TransactionSigned> {
+    // Exact decoding excludes trailing bytes, and payload transactions never include blob sidecars.
+    let tx = TransactionSigned::decode_2718_exact(raw)?;
+    let signature = *tx.signature();
+    // Unlike `into_typed_transaction`, `From` strips the signature without computing the hash.
+    Ok(TransactionSigned::new_unchecked(tx.into(), signature, keccak256(raw)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +607,79 @@ mod tests {
     use alloy_genesis::Genesis;
     use alloy_primitives::U256;
     use reth_chainspec::{Chain, ChainSpec};
+
+    #[cfg(feature = "std")]
+    use alloy_consensus::{
+        SignableTransaction, TxEip1559, TxEip2930, TxEip4844, TxEip7702, TxLegacy,
+    };
+    #[cfg(feature = "std")]
+    use alloy_eips::{
+        eip2718::Eip2718Error,
+        eip2930::{AccessList, AccessListItem},
+        eip7702::Authorization,
+        Encodable2718,
+    };
+    #[cfg(feature = "std")]
+    use alloy_primitives::Signature;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn payload_hash_matches_signed_envelope() {
+        let signature = Signature::test_signature();
+        let authorization = Authorization { chain_id: U256::ONE, address: Address::ZERO, nonce: 1 };
+        let transactions = [
+            TransactionSigned::Legacy(TxLegacy::default().into_signed(signature)),
+            TransactionSigned::Legacy(
+                TxLegacy { chain_id: Some(u64::MAX), ..Default::default() }.into_signed(signature),
+            ),
+            TransactionSigned::Eip2930(
+                TxEip2930 {
+                    access_list: AccessList(vec![AccessListItem {
+                        address: Address::ZERO,
+                        storage_keys: vec![B256::ZERO],
+                    }]),
+                    ..Default::default()
+                }
+                .into_signed(signature),
+            ),
+            TransactionSigned::Eip1559(
+                TxEip1559 { input: Bytes::from(vec![0xab; 1024]), ..Default::default() }
+                    .into_signed(signature),
+            ),
+            TransactionSigned::Eip4844(
+                TxEip4844 {
+                    blob_versioned_hashes: vec![B256::repeat_byte(1)],
+                    ..Default::default()
+                }
+                .into_signed(signature),
+            ),
+            TransactionSigned::Eip7702(
+                TxEip7702 {
+                    authorization_list: vec![authorization.into_signed(signature)],
+                    ..Default::default()
+                }
+                .into_signed(signature),
+            ),
+        ];
+        for tx in transactions {
+            let mut raw = tx.encoded_2718();
+            let decoded = decode_payload_transaction(&raw).unwrap();
+            assert_eq!(decoded.tx_hash(), tx.tx_hash());
+            assert_eq!(decoded, tx);
+
+            raw.push(0);
+            assert_eq!(
+                decode_payload_transaction(&raw).unwrap_err().to_string(),
+                "unexpected length"
+            );
+        }
+        let mut tagged = vec![0];
+        tagged.extend(TxLegacy::default().into_signed(signature).encoded_2718());
+        assert!(matches!(
+            decode_payload_transaction(&tagged),
+            Err(Eip2718Error::UnexpectedType(0))
+        ));
+    }
 
     #[test]
     fn test_evm_env_for_header_uses_chain_blob_params() {
