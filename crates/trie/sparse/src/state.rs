@@ -3,7 +3,10 @@ use crate::{
     TrieNodeEpoch,
 };
 use alloc::vec::Vec;
-use alloy_primitives::{map::B256Map, B256};
+use alloy_primitives::{
+    map::{B256Map, B256Set},
+    B256,
+};
 use either::Either;
 use reth_execution_errors::{SparseStateTrieResult, SparseTrieErrorKind};
 use reth_trie_common::{
@@ -185,28 +188,33 @@ where
 
     /// Returns mutable reference to storage sparse trie if it was revealed.
     pub fn storage_trie_mut(&mut self, address: &B256) -> Option<&mut S> {
-        self.storage.tries.get_mut(address).and_then(|e| e.as_revealed_mut())
+        let trie = self.storage.tries.get_mut(address)?.as_revealed_mut()?;
+        self.storage.touched.insert(*address);
+        Some(trie)
     }
 
     /// Returns mutable reference to storage tries.
     pub const fn storage_tries_mut(&mut self) -> &mut B256Map<RevealableSparseTrie<S>> {
+        // The caller can also replace or remove entries without going through the address APIs.
+        self.storage.untracked = true;
         &mut self.storage.tries
     }
 
     /// Takes the storage trie for the provided address.
     pub fn take_storage_trie(&mut self, address: &B256) -> Option<RevealableSparseTrie<S>> {
-        self.storage.tries.remove(address)
+        self.storage.remove(address)
     }
 
     /// Takes the storage trie for the provided address, creating a blind one if it doesn't exist.
     pub fn take_or_create_storage_trie(&mut self, address: &B256) -> RevealableSparseTrie<S> {
-        self.storage.tries.remove(address).unwrap_or_else(|| {
+        self.take_storage_trie(address).unwrap_or_else(|| {
             self.storage.cleared_tries.pop().unwrap_or_else(|| self.storage.default_trie.clone())
         })
     }
 
     /// Inserts storage trie for the provided address.
     pub fn insert_storage_trie(&mut self, address: B256, storage_trie: RevealableSparseTrie<S>) {
+        self.storage.touched.insert(address);
         self.storage.tries.insert(address, storage_trie);
     }
 
@@ -348,18 +356,28 @@ where
 
     /// Returns storage sparse trie root if the trie has been revealed.
     pub fn storage_root(&mut self, account: &B256, new_epoch: TrieNodeEpoch) -> Option<B256> {
-        self.storage.tries.get_mut(account).and_then(|trie| trie.root(new_epoch))
+        Some(self.storage_trie_mut(account)?.root(new_epoch))
     }
 
     /// Returns the roots of all revealed storage tries, keyed by hashed account address.
     ///
     /// Dirty roots are computed at `new_epoch`; blind storage tries are omitted.
     pub fn storage_roots(&mut self, new_epoch: TrieNodeEpoch) -> B256Map<B256> {
-        self.storage
-            .tries
-            .iter_mut()
-            .filter_map(|(address, trie)| trie.root(new_epoch).map(|root| (*address, root)))
-            .collect()
+        self.storage.reindex_if_needed();
+        let StorageTries { tries, touched, roots, .. } = &mut self.storage;
+        touched.retain(|address| {
+            let Some(trie) = tries.get_mut(address).and_then(|trie| trie.as_revealed_mut()) else {
+                roots.remove(address);
+                // Blind tries must still be visited by storage_trie_updates.
+                return true
+            };
+            roots.insert(*address, trie.root(new_epoch));
+
+            // Hashing can produce updates, and callers may collect roots before taking them.
+            let updates = trie.updates_ref();
+            !updates.updated_nodes.is_empty() || !updates.removed_nodes.is_empty()
+        });
+        roots.clone()
     }
 
     /// Returns mutable reference to the revealed account sparse trie.
@@ -404,11 +422,12 @@ where
     ///
     /// Panics if any of the storage tries are not revealed.
     pub fn storage_trie_updates(&mut self) -> B256Map<StorageTrieUpdates> {
-        self.storage
-            .tries
-            .iter_mut()
-            .map(|(address, trie)| {
-                let trie = trie.as_revealed_mut().unwrap();
+        self.storage.reindex_if_needed();
+        let StorageTries { tries, touched, .. } = &mut self.storage;
+        touched
+            .iter()
+            .map(|address| {
+                let trie = tries.get_mut(address).and_then(|trie| trie.as_revealed_mut()).unwrap();
                 let updates = trie.take_updates();
                 let updates = StorageTrieUpdates {
                     storage_nodes: updates.updated_nodes,
@@ -511,6 +530,12 @@ where
 struct StorageTries<S = ArenaParallelSparseTrie> {
     /// Sparse storage tries.
     tries: B256Map<RevealableSparseTrie<S>>,
+    /// Roots at the last snapshot, excluding tries since removed or evicted.
+    roots: B256Map<B256>,
+    /// Tries that may differ from the snapshot or still have uncollected updates.
+    touched: B256Set,
+    /// The entire map was borrowed mutably, so the next collection must visit every trie.
+    untracked: bool,
     /// Cleared storage tries, kept for re-use.
     cleared_tries: Vec<RevealableSparseTrie<S>>,
     /// A default cleared trie instance, which will be cloned when creating new tries.
@@ -554,7 +579,7 @@ impl<S: SparseTrieTrait> StorageTries<S> {
         let evicted = addresses_to_evict.len();
         self.cleared_tries.reserve(evicted);
         for address in addresses_to_evict {
-            if let Some(trie) = self.tries.remove(&address) {
+            if let Some(trie) = self.remove(&address) {
                 self.cleared_tries.push(trie);
             }
         }
@@ -567,16 +592,36 @@ impl<S: SparseTrieTrait> StorageTries<S> {
     /// Returns all fields to a cleared state, equivalent to the default state, keeping cleared
     /// collections for re-use later when possible.
     fn clear(&mut self) {
+        self.roots.clear();
+        self.touched.clear();
+        self.untracked = false;
         self.cleared_tries.extend(self.tries.drain().map(|(_, mut trie)| {
             trie.clear();
             trie
         }));
+    }
+
+    fn remove(&mut self, address: &B256) -> Option<RevealableSparseTrie<S>> {
+        let trie = self.tries.remove(address)?;
+        self.roots.remove(address);
+        self.touched.remove(address);
+        Some(trie)
+    }
+
+    fn reindex_if_needed(&mut self) {
+        if self.untracked {
+            self.roots.clear();
+            self.touched.clear();
+            self.touched.extend(self.tries.keys().copied());
+            self.untracked = false;
+        }
     }
 }
 
 impl<S: SparseTrieTrait + Clone> StorageTries<S> {
     // Returns mutable reference to storage sparse trie, creating a blind one if it doesn't exist.
     fn get_or_create_trie_mut(&mut self, address: B256) -> &mut RevealableSparseTrie<S> {
+        self.touched.insert(address);
         self.tries.entry(address).or_insert_with(|| {
             self.cleared_tries.pop().unwrap_or_else(|| self.default_trie.clone())
         })
@@ -601,6 +646,7 @@ mod tests {
     use reth_trie::{updates::StorageTrieUpdates, HashBuilder, EMPTY_ROOT_HASH};
     use reth_trie_common::{
         proof::{ProofNodes, ProofRetainer},
+        root::storage_root_unsorted,
         BranchNode, BranchNodeMasks, BranchNodeMasksMap, DecodedMultiProofV2, LeafNode, RlpNode,
         TrieAccount, TrieMask, TrieNode,
     };
@@ -1106,6 +1152,95 @@ mod tests {
                 }
             );
         });
+    }
+
+    #[reth_concurrency::test]
+    fn storage_snapshots_follow_revelation_updates_and_eviction() {
+        let mut sparse = SparseStateTrie::new()
+            .with_accounts_trie(RevealableSparseTrie::revealed_empty())
+            .with_updates(true);
+        let account = B256::ZERO;
+        let prewarmed = B256::with_last_byte(1);
+        sparse
+            .reveal_decoded_multiproof_v2(DecodedMultiProofV2 {
+                storage_proofs: B256Map::from_iter([
+                    (account, vec![ProofTrieNode::empty()]),
+                    (prewarmed, vec![ProofTrieNode::empty()]),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut expected =
+            B256Map::from_iter([(account, EMPTY_ROOT_HASH), (prewarmed, EMPTY_ROOT_HASH)]);
+        assert_eq!(sparse.storage_roots(epoch(1)), expected);
+        assert!(sparse.storage_trie_updates().is_empty());
+
+        // A nested branch produces a persisted node even when roots are collected first.
+        let first = B256::repeat_byte(0x10);
+        let second = B256::repeat_byte(0x11);
+        let mut sibling = first;
+        sibling[1] = 0x20;
+        let slots = [first, second, sibling];
+        let mut changes =
+            B256Map::from_iter(slots.map(|slot| (slot, LeafUpdate::Changed(vec![1]))));
+        sparse
+            .storage_trie_mut(&account)
+            .unwrap()
+            .update_leaves(&mut changes, |_, _| unreachable!())
+            .unwrap();
+        expected.insert(account, storage_root_unsorted(slots.map(|slot| (slot, U256::ONE))));
+        assert_eq!(sparse.storage_roots(epoch(2)), expected);
+        let updates = sparse.take_trie_updates().unwrap();
+        assert!(!updates.storage_tries[&account].storage_nodes.is_empty());
+        assert!(sparse.storage_trie_updates().is_empty());
+        assert_eq!(sparse.storage_roots(epoch(2)), expected);
+
+        // Jobs take and return their trie before the block collects updates, then roots.
+        let mut trie = sparse.take_or_create_storage_trie(&account);
+        let mut changes =
+            B256Map::from_iter(slots.map(|slot| (slot, LeafUpdate::Changed(Vec::new()))));
+        trie.update_leaves(&mut changes, |_, _| unreachable!()).unwrap();
+        assert_eq!(trie.root(epoch(3)), Some(EMPTY_ROOT_HASH));
+        sparse.insert_storage_trie(account, trie);
+        let (_, updates) = sparse.root_with_updates(epoch(3)).unwrap();
+        assert!(!updates.storage_tries[&account].removed_nodes.is_empty());
+        expected.insert(account, EMPTY_ROOT_HASH);
+        let before_prune = sparse.storage_roots(epoch(3));
+        sparse.prune(epoch(3));
+        assert_eq!(before_prune, expected);
+        expected.remove(&prewarmed);
+        assert_eq!(sparse.storage_roots(epoch(4)), expected);
+        sparse.prune(epoch(4));
+        assert!(sparse.storage_roots(epoch(4)).is_empty());
+    }
+
+    #[test]
+    fn storage_snapshots_track_map_edits_and_clear() {
+        let mut sparse = SparseStateTrie::new();
+        let old = B256::ZERO;
+        let new = B256::with_last_byte(1);
+        sparse
+            .get_or_create_storage_trie_mut(old)
+            .reveal_root(&mut [ProofTrieNode::empty()], true)
+            .unwrap();
+        assert_eq!(sparse.storage_roots(epoch(1)), B256Map::from_iter([(old, EMPTY_ROOT_HASH)]));
+
+        let tries = sparse.storage_tries_mut();
+        let trie = tries.remove(&old).unwrap();
+        tries.insert(new, trie);
+        assert!(sparse.storage_trie_updates().is_empty());
+        assert_eq!(sparse.storage_roots(epoch(2)), B256Map::from_iter([(new, EMPTY_ROOT_HASH)]));
+        let trie = sparse.take_storage_trie(&new).unwrap();
+        assert!(sparse.storage_roots(epoch(3)).is_empty());
+        sparse.insert_storage_trie(new, trie);
+        assert_eq!(sparse.storage_roots(epoch(4)).len(), 1);
+        sparse.insert_storage_trie(new, RevealableSparseTrie::blind());
+        assert!(sparse.storage_roots(epoch(5)).is_empty());
+        sparse.insert_storage_trie(old, RevealableSparseTrie::revealed_empty());
+        assert_eq!(sparse.storage_roots(epoch(6)).len(), 1);
+        sparse.clear();
+        assert!(sparse.storage_roots(epoch(7)).is_empty());
+        assert!(sparse.storage_trie_updates().is_empty());
     }
 
     fn decode_proof_nodes(nodes: ProofNodes, masks: BranchNodeMasksMap) -> Vec<ProofTrieNode> {
