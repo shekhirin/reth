@@ -800,6 +800,11 @@ impl<T: EvmTypes> PoolTx<T> {
         }
         Ok(())
     }
+
+    /// Checks the original pool reads without locking the slot used by block execution.
+    pub(super) fn matches(&self, predicted: &PredictedState, index: usize) -> bool {
+        self.reads.matches(predicted, index)
+    }
 }
 
 /// Results of pool transactions that may seed the [`PrewarmResults`] of a block on top of the
@@ -1617,6 +1622,26 @@ mod tests {
             reuse_pool(&txs, &txs[1..], BENEFICIARY),
             [Err(ReuseMiss::Missing), Ok(()), Ok(())]
         );
+    }
+
+    #[reth_concurrency::test]
+    fn refreshes_pool_result_after_an_earlier_counter_write() {
+        let txs = [tx(1, 0, COUNTER, 1), tx(2, 0, COUNTER, 2)];
+        let seeds =
+            PoolSeeds::new(Arc::new(pool_results(&txs)), BENEFICIARY, BlockEnvFields::default());
+        let mut prewarm = Prewarm::new(&txs, &[]);
+        let second = prewarm.results.seed(1, txs[1].tx_hash(), &seeds).unwrap();
+        assert!(second.matches(prewarm.results.predicted(), 1));
+        let first = prewarm.results.seed(0, txs[0].tx_hash(), &seeds).unwrap();
+        assert!(first.matches(prewarm.results.predicted(), 0));
+        assert!(!second.matches(prewarm.results.predicted(), 1));
+        prewarm.run(1);
+        let reused = execute(&txs, Some(&mut prewarm), false, BENEFICIARY);
+        let expected = execute(&txs, None, false, BENEFICIARY);
+        assert_eq!(reused.outcomes, [Ok(()), Ok(())]);
+        assert_eq!(reused.receipts, expected.receipts);
+        assert_eq!(reused.bundle, expected.bundle);
+        assert_eq!(reused.changes, expected.changes);
     }
 
     #[reth_concurrency::test]

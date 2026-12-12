@@ -319,7 +319,7 @@ where
     }
 
     /// Executes a single prewarm transaction on the current pool thread's EVM, or only loads the
-    /// reads of its `seeded` pool transaction result.
+    /// reads of its `seeded` pool result if its dependencies still match.
     ///
     /// Lazily initialises per-thread [`PrewarmEvmState`] via
     /// [`get_or_init`](reth_tasks::WorkerStatefulPool::get_or_init) on first access.
@@ -356,7 +356,12 @@ where
                     }
                 };
 
-                if let Some(seeded) = seeded {
+                // Earlier transactions can invalidate a pool result before its worker starts.
+                // Refresh now instead of waiting for every other prewarm job to finish.
+                if let Some(seeded) = seeded &&
+                    let Some(results) = &ctx.prewarm_results &&
+                    seeded.matches(results.predicted(), index)
+                {
                     // Block execution loads the reads to validate the result.
                     if let Err(err) = seeded.load_reads(evm.state_db_mut()) {
                         trace!(
@@ -1029,8 +1034,7 @@ pub struct PrewarmMetrics {
     pub(crate) cache_saving_duration: Gauge,
     /// Counter for transaction execution errors during prewarming
     pub(crate) transaction_errors: Counter,
-    /// Counter for transactions seeded with results of pool transactions instead of being
-    /// executed.
+    /// Transactions initially seeded from the pool, including those later refreshed.
     pub(crate) seeded_transactions: Counter,
     /// A histogram of BAL slot iteration duration during prefetching
     pub(crate) bal_slot_iteration_duration: Histogram,
