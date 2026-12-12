@@ -1905,6 +1905,34 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[reth_concurrency::test]
+    fn writeback_preserves_transaction_boundaries() {
+        let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
+        for commit in [false, true] {
+            let tx = db.tx_mut().expect(ERROR_INIT_TX);
+            tx.put::<CanonicalHeaders>(1, B256::ZERO).expect(ERROR_PUT);
+            let writeback = tx.writeback_task().unwrap();
+            thread::scope(|scope| {
+                let task = scope.spawn(writeback);
+                tx.put::<CanonicalHeaders>(2, B256::ZERO).expect(ERROR_PUT);
+                task.join().unwrap().unwrap();
+            });
+            if commit {
+                tx.commit_durable().expect(ERROR_COMMIT);
+            } else {
+                tx.abort();
+            }
+            let reader = db.tx().unwrap();
+            for key in [1, 2] {
+                assert_eq!(
+                    reader.get::<CanonicalHeaders>(key).unwrap(),
+                    commit.then_some(B256::ZERO)
+                );
+            }
+        }
+    }
+
     #[reth_concurrency::test]
     fn commit_durable_syncs_non_durable_env() {
         let tempdir = tempfile::TempDir::new().expect(ERROR_TEMPDIR);

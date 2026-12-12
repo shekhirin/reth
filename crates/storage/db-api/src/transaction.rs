@@ -97,4 +97,11 @@ pub trait DbTxMut: Send {
     fn cursor_write<T: Table>(&self) -> Result<Self::CursorMut<T>, DatabaseError>;
     /// `DupCursor` mut.
     fn cursor_dup_write<T: DupSort>(&self) -> Result<Self::DupCursorMut<T>, DatabaseError>;
+
+    /// Returns a task to submit dirty pages for writeback while preparing more changes.
+    /// Run it at most once and join before committing. It does not commit or replace a
+    /// durability barrier. Backends without asynchronous writeback return `None`.
+    fn writeback_task(&self) -> Option<Box<dyn FnOnce() -> Result<(), DatabaseError> + Send + '_>> {
+        None
+    }
 }

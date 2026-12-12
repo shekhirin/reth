@@ -505,6 +505,46 @@ impl DbTxMut for Tx<RW> {
     fn cursor_dup_write<T: DupSort>(&self) -> Result<Self::DupCursorMut<T>, DatabaseError> {
         self.new_cursor()
     }
+
+    #[cfg(target_os = "linux")]
+    fn writeback_task(&self) -> Option<Box<dyn FnOnce() -> Result<(), DatabaseError> + Send + '_>> {
+        let environment = self.inner.env();
+        if !environment.is_write_map() {
+            return None
+        }
+        Some(Box::new(move || {
+            environment.with_raw_env_ptr(|env| {
+                let mut fd = -1;
+                // SAFETY: the borrowed environment keeps its descriptor alive.
+                // The descriptor is borrowed and must not be closed.
+                let rc = unsafe { reth_libmdbx::ffi::mdbx_env_get_fd(env, &mut fd) };
+                if rc != reth_libmdbx::ffi::MDBX_SUCCESS {
+                    warn!(target: "db::mdbx", rc, "Cannot obtain descriptor for writeback");
+                    return Ok(())
+                }
+
+                // SAFETY: the descriptor belongs to the live environment. The zero length
+                // covers the file through EOF. WRITE alone requests submission, not a barrier.
+                if unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(
+                            libc::ENOSYS |
+                            libc::EOPNOTSUPP |
+                            libc::EPERM |
+                            libc::EINVAL |
+                            libc::EACCES |
+                            libc::EINTR |
+                            libc::ENOMEM |
+                            libc::ESPIPE,
+                        ) => {}
+                        _ => return Err(DatabaseError::Custom(Arc::new(err))),
+                    }
+                }
+                Ok(())
+            })
+        }))
+    }
 }
 
 #[cfg(test)]
