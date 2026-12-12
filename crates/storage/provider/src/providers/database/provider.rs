@@ -803,22 +803,34 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 let start = Instant::now();
                 let batch = ExecutedBlock::hashed_state_refs(state_trie_blocks);
                 let mask = ExecutedBlock::hashed_state_refs(state_trie_masking_blocks);
-                let merged_hashed_state =
-                    HashedPostStateSorted::disjointed_merge_batch(&batch, &mask);
-                if !merged_hashed_state.is_empty() {
-                    self.write_hashed_state(&merged_hashed_state)?;
-                }
-                timings.write_hashed_state += start.elapsed();
+                let mut merged_trie = TrieUpdatesSorted::default();
 
-                let start = Instant::now();
-                let batch = ExecutedBlock::trie_updates_refs(state_trie_blocks);
-                let mask = ExecutedBlock::trie_updates_refs(state_trie_masking_blocks);
-                let merged_trie =
-                    Arc::new(TrieUpdatesSorted::disjointed_merge_batch(&batch, &mask));
+                // Resolving the hashed state above also resolves each block's lazy trie data.
+                // Overlap the trie merge with the hashed-state writes, keeping both MDBX
+                // writes on this thread and joining the worker even on a write error.
+                runtime.storage_pool().in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let _guard = span.enter();
+                        let updates = ExecutedBlock::trie_updates_refs(state_trie_blocks);
+                        let masking = ExecutedBlock::trie_updates_refs(state_trie_masking_blocks);
+                        merged_trie = TrieUpdatesSorted::disjointed_merge_batch(&updates, &masking);
+                    });
+
+                    let merged_hashed_state =
+                        HashedPostStateSorted::disjointed_merge_batch(&batch, &mask);
+                    if !merged_hashed_state.is_empty() {
+                        self.write_hashed_state(&merged_hashed_state)?;
+                    }
+                    timings.write_hashed_state = start.elapsed();
+                    Ok::<_, ProviderError>(())
+                })?;
+
                 if !merged_trie.is_empty() {
                     self.write_trie_updates_sorted(&merged_trie)?;
                 }
-                timings.write_trie_updates += start.elapsed();
+                // Count only the part of trie preparation that the writer waited for.
+                timings.write_trie_updates =
+                    start.elapsed().saturating_sub(timings.write_hashed_state);
             }
 
             // Full mode: update history indices
@@ -5092,6 +5104,7 @@ mod tests {
         let masked_slot = B256::with_last_byte(0x32);
         let kept_account_node = Nibbles::from_nibbles([0x1, 0x2]);
         let masked_account_node = Nibbles::from_nibbles([0x1, 0x3]);
+        let equal_account_node = Nibbles::from_nibbles([0x1, 0x4]);
         let kept_storage_node = Nibbles::from_nibbles([0x2, 0x1]);
         let masked_storage_node = Nibbles::from_nibbles([0x2, 0x2]);
         let full_persist_base = &blocks[0];
@@ -5114,6 +5127,7 @@ mod tests {
             vec![
                 (kept_account_node, Some(branch(0b0000_1111_0000_1111))),
                 (masked_account_node, Some(branch(0b1111_0000_1111_0000))),
+                (equal_account_node, Some(branch(0b0011_1100))),
             ],
             B256Map::from_iter([
                 (
@@ -5147,8 +5161,12 @@ mod tests {
                 HashedStorageSorted { storage_slots: vec![(masked_slot, U256::from(4))] },
             )]),
         );
+        // An equal update in the mask must not suppress the node from the persisted batch.
         let deferred_trie_updates = TrieUpdatesSorted::new(
-            vec![(masked_account_node, Some(branch(0b0011_0011)))],
+            vec![
+                (masked_account_node, Some(branch(0b0011_0011))),
+                (equal_account_node, Some(branch(0b0011_1100))),
+            ],
             B256Map::from_iter([(
                 masked_storage,
                 StorageTrieUpdatesSorted {
@@ -5210,6 +5228,10 @@ mod tests {
         let mut account_trie = tx.cursor_read::<tables::AccountsTrie>().unwrap();
         assert!(account_trie.seek_exact(StoredNibbles(kept_account_node)).unwrap().is_some());
         assert!(account_trie.seek_exact(StoredNibbles(masked_account_node)).unwrap().is_none());
+        assert_eq!(
+            account_trie.seek_exact(StoredNibbles(equal_account_node)).unwrap(),
+            Some((StoredNibbles(equal_account_node), branch(0b0011_1100)))
+        );
 
         let mut storage_trie = tx.cursor_dup_read::<tables::StoragesTrie>().unwrap();
         let kept_entries: Vec<_> = storage_trie
