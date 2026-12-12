@@ -29,7 +29,7 @@ pub mod metrics;
 use crate::{error::StateRootTaskError, FastInstant as Instant};
 use alloy_primitives::B256;
 use reth_concurrency::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
     channel::{unbounded, Receiver, Sender},
 };
 use reth_provider::{DatabaseProviderROFactory, ProviderError, ProviderResult, StateProofProvider};
@@ -411,9 +411,7 @@ fn spawn_workers<Factory, J>(
     let rt = runtime.clone();
     let parent_span = tracing::Span::current();
     runtime.spawn_blocking_named(kind.task_name(), move || {
-        let next_worker_id = AtomicUsize::new(0);
-        kind.pool(&rt).broadcast(worker_count, |_| {
-            let worker_id = next_worker_id.fetch_add(1, Ordering::Relaxed);
+        let run_worker = |worker_id| {
             let _guard = kind.span(&parent_span, worker_id).entered();
 
             if let Err(error) = run(&worker, worker_id) {
@@ -431,6 +429,13 @@ fn spawn_workers<Factory, J>(
                 }));
                 // The send fails only once the handle is dropped, when nobody waits for results.
                 let _ = worker.result_tx.send(Err(error));
+            }
+        };
+        // Queue only the requested workers instead of waking the entire pool to claim IDs.
+        kind.pool(&rt).in_place_scope(|scope| {
+            let run_worker = &run_worker;
+            for worker_id in 0..worker_count {
+                scope.spawn(move |_| run_worker(worker_id));
             }
         });
     });
