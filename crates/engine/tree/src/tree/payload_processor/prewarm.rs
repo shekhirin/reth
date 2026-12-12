@@ -391,7 +391,9 @@ where
                 };
 
                 if let Some(seeded) = seeded {
-                    // Block execution loads the reads to validate the result.
+                    // A pool result already has a write set. Start its proofs while we
+                    // warm the reads that block execution will validate.
+                    send_hints(seeded.state());
                     if let Err(err) = seeded.load_reads(evm.state_db_mut()) {
                         trace!(
                             target: "engine::tree::payload_processor::prewarm",
@@ -400,7 +402,6 @@ where
                             "Failed to load reads of seeded pool transaction",
                         );
                     }
-                    send_hints(seeded.state());
                     return;
                 }
 
