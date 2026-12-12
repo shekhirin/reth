@@ -688,6 +688,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         let rocksdb_enabled =
             rocksdb_ctx.as_ref().is_some_and(|ctx| ctx.storage_settings.storage_v2);
 
+        let mut writeback_result = Ok(());
         let mut sf_result = None;
         let mut rocksdb_result = None;
 
@@ -807,6 +808,17 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                     HashedPostStateSorted::disjointed_merge_batch(&batch, &mask);
                 if !merged_hashed_state.is_empty() {
                     self.write_hashed_state(&merged_hashed_state)?;
+                    // Overlap writeback of the state pages with the remaining trie updates.
+                    if state_trie_blocks.len() > 1 &&
+                        let Some(writeback) = self.tx_ref().writeback_task()
+                    {
+                        let result = &mut writeback_result;
+                        let parent = &span;
+                        s.spawn(move |_| {
+                            let _guard = parent.enter();
+                            *result = writeback();
+                        });
+                    }
                 }
                 timings.write_hashed_state += start.elapsed();
 
@@ -853,6 +865,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         })?;
 
         // Collect results from spawned tasks
+        writeback_result?;
         if !blocks.is_empty() {
             timings.sf = sf_result.ok_or(StaticFileWriterError::ThreadPanic("static file"))??;
         }
