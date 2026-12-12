@@ -3445,6 +3445,15 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
                 Some(node) => {
                     if !key.is_empty() {
                         *num_entries += 1;
+                        // A leaf update need not change the masks of its parent. Only
+                        // check branches without child hashes before dirtying the page.
+                        if node.hash_mask.is_empty() &&
+                            let Some((_, previous)) =
+                                account_trie_cursor.seek_exact(nibbles.clone())? &&
+                            previous == *node
+                        {
+                            continue
+                        }
                         account_trie_cursor.upsert(nibbles, node)?;
                     }
                 }
@@ -5005,6 +5014,9 @@ mod tests {
         // We should have 2 account insertions + 1 account deletion + 1 storage insertion + 3
         // storage deletions = 7
         assert_eq!(num_entries, 7);
+
+        // Replaying the same batch still counts every processed entry.
+        assert_eq!(provider_rw.write_trie_updates_sorted(&trie_updates).unwrap(), num_entries);
 
         // Verify account trie updates were written correctly
         let tx = provider_rw.tx_ref();
