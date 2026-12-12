@@ -1906,6 +1906,25 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn writeback_preserves_transaction_boundaries() {
+        let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
+        let tx = db.tx_mut().expect(ERROR_INIT_TX);
+        tx.put::<CanonicalHeaders>(1, B256::ZERO).expect(ERROR_PUT);
+        tx.start_writeback().unwrap();
+        tx.abort();
+        assert_eq!(db.tx().unwrap().get::<CanonicalHeaders>(1).unwrap(), None);
+
+        let tx = db.tx_mut().expect(ERROR_INIT_TX);
+        tx.put::<CanonicalHeaders>(1, B256::ZERO).expect(ERROR_PUT);
+        tx.start_writeback().unwrap();
+        tx.put::<CanonicalHeaders>(2, B256::ZERO).expect(ERROR_PUT);
+        tx.commit_durable().expect(ERROR_COMMIT);
+        let reader = db.tx().unwrap();
+        assert_eq!(reader.get::<CanonicalHeaders>(1).unwrap(), Some(B256::ZERO));
+        assert_eq!(reader.get::<CanonicalHeaders>(2).unwrap(), Some(B256::ZERO));
+    }
+
+    #[reth_concurrency::test]
     fn commit_durable_syncs_non_durable_env() {
         let tempdir = tempfile::TempDir::new().expect(ERROR_TEMPDIR);
         let mut env = DatabaseEnv::open(

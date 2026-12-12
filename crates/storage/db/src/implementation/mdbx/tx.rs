@@ -466,6 +466,30 @@ impl DbTxMut for Tx<RW> {
     type CursorMut<T: Table> = Cursor<RW, T>;
     type DupCursorMut<T: DupSort> = Cursor<RW, T>;
 
+    #[cfg(target_os = "linux")]
+    fn start_writeback(&self) -> Result<(), DatabaseError> {
+        self.inner.env().with_raw_env_ptr(|env| {
+            let mut fd = -1;
+            // SAFETY: the transaction keeps the environment and its descriptor alive.
+            // The descriptor is borrowed and must not be closed.
+            let rc = unsafe { reth_libmdbx::ffi::mdbx_env_get_fd(env, &mut fd) };
+            if rc != reth_libmdbx::ffi::MDBX_SUCCESS {
+                return Err(DatabaseError::Stats(reth_libmdbx::Error::from_err_code(rc).into()))
+            }
+
+            // SAFETY: the descriptor belongs to the live environment. The zero length
+            // covers the file through EOF. WRITE alone requests submission, not a barrier.
+            if unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) } != 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EINVAL) => {}
+                    _ => return Err(DatabaseError::Custom(Arc::new(err))),
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn put<T: Table>(&self, key: T::Key, value: T::Value) -> Result<(), DatabaseError> {
         self.put::<T>(PutKind::Upsert, key, value)
     }

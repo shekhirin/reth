@@ -807,6 +807,10 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                     HashedPostStateSorted::disjointed_merge_batch(&batch, &mask);
                 if !merged_hashed_state.is_empty() {
                     self.write_hashed_state(&merged_hashed_state)?;
+                    // Overlap writeback of the state pages with the remaining trie updates.
+                    if state_trie_blocks.len() > 1 {
+                        self.tx_ref().start_writeback()?;
+                    }
                 }
                 timings.write_hashed_state += start.elapsed();
 

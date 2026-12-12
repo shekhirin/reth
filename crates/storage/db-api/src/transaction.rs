@@ -80,6 +80,13 @@ pub trait DbTxMut: Send {
         + DbCursorRO<T>
         + Send;
 
+    /// Hint that dirty data pages can start writeback while more changes are prepared.
+    /// This neither commits the transaction nor replaces the usual durability barrier.
+    /// Backends without asynchronous writeback may ignore the hint.
+    fn start_writeback(&self) -> Result<(), DatabaseError> {
+        Ok(())
+    }
+
     /// Put value to database
     fn put<T: Table>(&self, key: T::Key, value: T::Value) -> Result<(), DatabaseError>;
     /// Append value with the largest key to database. This should have the same
