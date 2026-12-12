@@ -14,10 +14,7 @@ use alloy_primitives::{
 };
 use alloy_rlp::{Decodable, Encodable};
 use metrics::{Gauge, Histogram};
-use reth_concurrency::sync::{
-    channel::{self, mpsc, select_biased, Receiver, Sender},
-    rayon,
-};
+use reth_concurrency::sync::channel::{self, mpsc, select_biased, Receiver, Sender};
 use reth_metrics::Metrics;
 use reth_primitives_traits::Account;
 use reth_tasks::Runtime;
@@ -37,12 +34,11 @@ use reth_trie_sparse::{
     ArenaParallelSparseTrie, DeferredDrops, LeafUpdate, RevealableSparseTrie, SparseStateTrie,
     SparseTrie, TrieNodeEpoch,
 };
-use tracing::{debug, debug_span, error, instrument, trace_span};
+use tracing::{debug, debug_span, error, instrument, trace_span, Span};
 
 /// Computes a block's state root by applying streamed updates to an in-memory [`SparseStateTrie`].
 /// Updates that reach a blinded node stay pending while the task fetches the missing proof. The
-/// account trie stays on this task's thread; storage tries can be moved into independent rayon
-/// jobs.
+/// account trie stays on this task's thread; storage tries can be moved into independent jobs.
 ///
 /// # Message flow
 ///
@@ -58,8 +54,8 @@ use tracing::{debug, debug_span, error, instrument, trace_span};
 ///    The task coalesces the [`ProofWorkerResult`]s returned through
 ///    [`ProofWorkerHandle::results`], reveals account proofs locally, and queues storage proofs on
 ///    the corresponding address' [`StorageTrieState`].
-/// 3. **Storage jobs:** [`Self::spawn_storage_jobs`] moves each [`StorageTrieWork`] into a rayon
-///    closure. A pass reveals queued proofs, applies unblocked leaves, and hashes the storage trie
+/// 3. **Storage jobs:** [`Self::spawn_storage_jobs`] queues each [`StorageTrieWork`] for a storage
+///    worker. A pass reveals queued proofs, applies unblocked leaves, and hashes the storage trie
 ///    once its pending leaves are drained. It sends [`StorageJobMessage::Done`] via
 ///    [`Self::storage_done_tx`] to [`Self::storage_done_rx`], returning ownership of the payload
 ///    along with newly discovered proof targets, cache counters, and any error. Small or
@@ -77,7 +73,7 @@ use tracing::{debug, debug_span, error, instrument, trace_span};
 /// There is at most one job per address, and no shared mutable access to its trie:
 ///
 /// ```text
-///                    dispatch: move StorageTrieWork to rayon
+///                    dispatch: move StorageTrieWork to a worker
 ///   Idle --------------------------------------------------------> InFlight
 ///   (task owns trie)                                               (job owns trie)
 ///        ^                                                              |
@@ -197,12 +193,16 @@ pub(super) struct SparseTrieCacheTask<A = ArenaParallelSparseTrie, S = ArenaPara
     storage: B256Map<StorageTrieState<S>>,
     /// Storage job buffers kept alive after returning their tries, until the result is sent.
     storage_to_drop: B256Map<StorageTrieState<S>>,
-    /// Number of storage tries currently owned by a job running off this thread.
+    /// Number of checked-out storage tries whose completion has not been handled yet.
     storage_in_flight: usize,
     /// Sender handed to storage jobs. Kept alive by the task so the receiver never disconnects.
     storage_done_tx: Sender<StorageJobMessage<S>>,
     /// Receives storage tries coming back from jobs spawned by this task.
     storage_done_rx: Receiver<StorageJobMessage<S>>,
+    /// The sole sender for this block. Drop it before the runtime so parked workers can exit.
+    storage_jobs: Option<Sender<(Span, StorageTrieJob<S>)>>,
+    /// Starts the block's storage workers lazily, only for rounds that exceed the inline budget.
+    executor: Runtime,
     /// Number of pending execution/prewarming updates received but not yet passed to
     /// `update_leaves`.
     pending_updates: usize,
@@ -241,7 +241,7 @@ where
         let (hashed_state_tx, hashed_state_rx) = channel::unbounded();
         let (storage_done_tx, storage_done_rx) = channel::unbounded();
 
-        let parent_span = tracing::Span::current();
+        let parent_span = Span::current();
         let hashing_metrics = metrics.clone();
         executor.spawn_blocking_named("trie-hashing", move || {
             let _span = trace_span!(parent: &parent_span, "run_hashing_task").entered();
@@ -276,6 +276,8 @@ where
             storage_in_flight: 0,
             storage_done_tx,
             storage_done_rx,
+            storage_jobs: None,
+            executor: executor.clone(),
             pending_updates: Default::default(),
             initial_updates_applied: false,
             final_hashed_state: Default::default(),
@@ -809,7 +811,7 @@ where
     /// leaf updates that were not tried against the current state of the trie yet.
     ///
     /// Each pass owns its address' payload for its whole duration, so the passes are independent
-    /// of each other and of this thread. Most of them are handed to the rayon pool; the ones that
+    /// of each other and of this thread. Most are handed to storage workers; the ones that
     /// would cost more in handoff than in work stay here, see [`StorageTrieWork::is_target_only`]
     /// and [`INLINE_STORAGE_WORK_UNITS`].
     #[instrument(
@@ -922,45 +924,50 @@ where
         Ok(updates_len_after < updates_len_before)
     }
 
-    /// Hands checked out storage tries to the rayon pool in chunks.
-    ///
-    /// Chunking amortizes the spawn cost over a batch, while each trie is still sent back on its
-    /// own so promotion does not wait for the rest of the chunk.
-    fn spawn_storage_jobs(&self, mut jobs: Vec<StorageTrieJob<S>>) {
+    /// Shares a bounded queue between the block's storage workers. The runtime reuses their
+    /// threads across blocks, but each block owns its queue and return channel.
+    fn spawn_storage_jobs(&mut self, jobs: Vec<StorageTrieJob<S>>) {
         if jobs.is_empty() {
             return;
         }
 
-        let parent_span = debug_span!("spawn_storage_jobs", n = jobs.len());
-        let chunk_len = storage_job_chunk_len(jobs.len());
         let new_epoch = self.new_epoch;
         let retain_updates = self.trie.retains_updates();
-        while !jobs.is_empty() {
-            let chunk = jobs.split_off(jobs.len().saturating_sub(chunk_len));
-            let storage_done_tx = self.storage_done_tx.clone();
-            let parent_span = parent_span.clone();
-            rayon::spawn(move || {
-                let _enter = debug_span!(
-                    target: "engine::tree::payload_processor::sparse_trie",
-                    parent: &parent_span,
-                    "storage_jobs",
-                    n = chunk.len(),
-                )
-                .entered();
-                for job in chunk {
-                    let address = job.address;
-                    let message = match panic::catch_unwind(AssertUnwindSafe(|| {
-                        job.run(new_epoch, retain_updates)
-                    })) {
-                        Ok(done) => StorageJobMessage::Done(done),
-                        Err(payload) => StorageJobMessage::Panicked { address, payload },
-                    };
-                    if storage_done_tx.send(message).is_err() {
-                        // Nobody is waiting for the result anymore, drop the rest here.
-                        return;
+        let tx = self.storage_jobs.get_or_insert_with(|| {
+            let count = self.executor.cpu_pool().current_num_threads().min(STORAGE_WORKERS.len());
+            // Allow short bursts without parking the producer or building a long backlog.
+            const JOBS_PER_WORKER: usize = 4;
+            let (tx, rx) = channel::bounded::<(Span, StorageTrieJob<S>)>(count * JOBS_PER_WORKER);
+            for &name in &STORAGE_WORKERS[..count] {
+                let rx = rx.clone();
+                let done = self.storage_done_tx.clone();
+                let parent = Span::current();
+                // A canceled block can still own a worker. Never queue behind its receive loop.
+                let worker = self.executor.try_spawn_blocking_named(name, move || {
+                    let _entered = parent.enter();
+                    while let Ok((span, job)) = rx.recv() {
+                        if done.send(job.execute(span, new_epoch, retain_updates)).is_err() {
+                            // The block was canceled. Drop queued work with the last receiver.
+                            break;
+                        }
                     }
+                });
+                if worker.is_none() {
+                    debug!(name, "Storage trie worker still busy");
                 }
-            });
+            }
+            tx
+        });
+
+        let span = debug_span!("spawn_storage_jobs", n = jobs.len()).or_current();
+        for job in jobs {
+            // A full queue or no available worker must not stall the sparse trie task. Keep
+            // the same completion path so each checked-out trie has exactly one return.
+            if let Err(err) = tx.try_send((span.clone(), job)) {
+                let (span, job) = err.into_inner();
+                let message = job.execute(span, new_epoch, retain_updates);
+                assert!(self.storage_done_tx.send(message).is_ok(), "task owns the receiver");
+            }
         }
     }
 
@@ -1417,9 +1424,21 @@ struct StorageTrieJob<S> {
 }
 
 impl<S: SparseTrie + Default> StorageTrieJob<S> {
-    fn run(mut self, new_epoch: TrieNodeEpoch, retain_updates: bool) -> StorageTrieJobDone<S> {
-        let output = self.work.run(new_epoch, retain_updates);
-        StorageTrieJobDone { address: self.address, work: self.work, output }
+    fn execute(
+        mut self,
+        span: Span,
+        new_epoch: TrieNodeEpoch,
+        retain_updates: bool,
+    ) -> StorageJobMessage<S> {
+        let address = self.address;
+        match panic::catch_unwind(AssertUnwindSafe(move || {
+            let _entered = span.entered();
+            let output = self.work.run(new_epoch, retain_updates);
+            StorageTrieJobDone { address, work: self.work, output }
+        })) {
+            Ok(done) => StorageJobMessage::Done(done),
+            Err(payload) => StorageJobMessage::Panicked { address, payload },
+        }
     }
 }
 
@@ -1427,9 +1446,8 @@ impl<S: SparseTrie + Default> StorageTrieJob<S> {
 enum StorageJobMessage<S> {
     /// The job finished and hands its payload back.
     Done(StorageTrieJobDone<S>),
-    /// The job panicked and its trie is lost. The global rayon pool has no panic handler, so a
-    /// panic escaping a spawned job would abort the process; it is caught and resumed on the task
-    /// thread instead, where it fails the state root calculation like an inline panic.
+    /// The job panicked and its trie is lost. Resume the panic on the task thread so it fails
+    /// the state root calculation rather than leaving the task waiting for a missing return.
     Panicked {
         /// Hashed address of the payload the job owned.
         address: B256,
@@ -1488,19 +1506,6 @@ fn merge_leaf_updates(queued: &mut B256Map<LeafUpdate>, updates: B256Map<LeafUpd
     }
 }
 
-/// Number of storage tries handed to a single spawned job.
-///
-/// Chunking keeps a block with thousands of tiny tries from paying a rayon spawn per trie, while
-/// staying small enough that one slow trie only delays the few behind it in its own chunk. Tries
-/// are still handed back one at a time, so a chunk does not delay promotion of the ones it
-/// already finished.
-fn storage_job_chunk_len(tries: usize) -> usize {
-    /// Upper bound on how many tries a single slow one can hold up.
-    const MAX_CHUNK_LEN: usize = 32;
-
-    tries.div_ceil(rayon::current_num_threads().max(1) * 4).clamp(1, MAX_CHUNK_LEN)
-}
-
 /// Metrics recorded by sparse trie and hashing tasks.
 #[derive(Metrics, Clone)]
 #[metrics(scope = "tree.root")]
@@ -1513,7 +1518,7 @@ pub(super) struct SparseTrieTaskMetrics {
     pub(super) sparse_trie_channel_wait_duration_histogram: Histogram,
     /// Histogram of durations spent processing trie updates and promoting pending accounts.
     pub(super) sparse_trie_process_updates_duration_histogram: Histogram,
-    /// Histogram of durations storage tries spend checked out for a job on another thread.
+    /// Histogram of durations storage tries spend checked out for a job.
     pub(super) sparse_trie_storage_job_duration_histogram: Histogram,
     /// Histogram of sparse trie final update durations.
     pub(super) sparse_trie_final_update_duration_histogram: Histogram,
@@ -1556,6 +1561,18 @@ const INITIAL_UPDATE_BATCH_SIZE: usize = 64;
 /// leaf updates to apply - runs on the sparse trie task itself, because handing the tries to
 /// another thread and waiting for them to come back costs more than the work.
 const INLINE_STORAGE_WORK_UNITS: usize = 16;
+
+/// Cap outer parallelism: large storage tries already parallelize their subtries on Rayon.
+const STORAGE_WORKERS: [&str; 8] = [
+    "trie-storage-0",
+    "trie-storage-1",
+    "trie-storage-2",
+    "trie-storage-3",
+    "trie-storage-4",
+    "trie-storage-5",
+    "trie-storage-6",
+    "trie-storage-7",
+];
 
 /// Dispatches work items as a single unit or in chunks based on target size and worker
 /// availability.
@@ -2108,8 +2125,8 @@ mod tests {
         assert_eq!(trie.retained_storage_tries_count(), 1, "only the idle trie can be reused");
 
         // Complete the held job after teardown, when its payload must be dropped by the sender.
-        let done = StorageTrieJob { address, work }.run(epoch, false);
-        assert!(done_tx.send(StorageJobMessage::Done(done)).is_err());
+        let done = StorageTrieJob { address, work }.execute(Span::none(), epoch, false);
+        assert!(done_tx.send(done).is_err());
         drop(updates_tx);
         drain_sparse_trie_tasks(&runtime);
     }
@@ -2176,6 +2193,58 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    fn storage_jobs_progress_while_another_block_owns_the_workers() {
+        let runtime = Runtime::test();
+        let (mut first, first_updates, _first_guard) =
+            test_task(&runtime, SparseStateTrie::default());
+        let (mut next, next_updates, _next_guard) = test_task(&runtime, SparseStateTrie::default());
+
+        // Keep the first block's queue open. Waiting behind its receive loops would deadlock.
+        let address = B256::repeat_byte(0x11);
+        for task in [&mut first, &mut next] {
+            task.storage_trie_state_mut(address);
+            let work = check_out_storage(task, address);
+            task.spawn_storage_jobs(vec![StorageTrieJob { address, work }]);
+        }
+        let returned = next.storage_done_rx.try_recv().expect("no free worker, must run inline");
+        next.on_storage_job_message(returned).unwrap();
+        assert_eq!(next.storage_in_flight, 0);
+
+        let returned = receive_storage_job(&first);
+        first.on_storage_job_message(returned).unwrap();
+        assert_eq!(first.storage_in_flight, 0);
+        drop((first_updates, next_updates, first, next));
+        drain_sparse_trie_tasks(&runtime);
+    }
+
+    #[reth_concurrency::test]
+    fn full_storage_queue_returns_each_trie_once() {
+        let runtime = Runtime::test();
+        let (mut task, updates_tx, _cancel_guard) = test_task(&runtime, SparseStateTrie::default());
+
+        // Hold the receiver here so the second job deterministically finds the queue full.
+        let (tx, rx) = channel::bounded(1);
+        task.storage_jobs = Some(tx);
+        let jobs = [B256::repeat_byte(0x11), B256::repeat_byte(0x22)].map(|address| {
+            task.storage_trie_state_mut(address);
+            StorageTrieJob { address, work: check_out_storage(&mut task, address) }
+        });
+        task.spawn_storage_jobs(jobs.into());
+        task.drain_returned_storage_tries().unwrap();
+        assert_eq!(task.storage_in_flight, 1);
+        let (span, job) = rx.try_recv().unwrap();
+        assert_eq!(job.address, B256::repeat_byte(0x11));
+        task.on_storage_job_message(job.execute(span, task.new_epoch, task.trie.retains_updates()))
+            .unwrap();
+        assert_eq!(task.storage_in_flight, 0);
+        assert!(rx.is_empty());
+        assert!(task.storage_done_rx.is_empty());
+
+        drop((updates_tx, task));
+        drain_sparse_trie_tasks(&runtime);
+    }
+
+    #[reth_concurrency::test]
     fn large_storage_batches_run_off_thread() {
         let runtime = Runtime::test();
         let trie = SparseStateTrie::default()
@@ -2210,6 +2279,7 @@ mod tests {
         task.on_proofs(DecodedMultiProofV2 { account_proofs: Vec::new(), storage_proofs }).unwrap();
 
         assert_eq!(task.storage_in_flight, leaves.len());
+        assert!(runtime.try_spawn_blocking_named(STORAGE_WORKERS[0], || {}).is_none());
         assert!(task.has_pending_sparse_trie_updates(), "completion must wait for the reveals");
 
         while task.storage_in_flight > 0 {
