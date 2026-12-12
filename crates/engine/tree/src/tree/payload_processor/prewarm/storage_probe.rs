@@ -13,9 +13,9 @@ use evm2::{
 use reth_execution_cache::{CachedStatus, ExecutionCache};
 
 /// Large batches typically contain many ABI-encoded arguments and have high gas limits.
-const MIN_GAS: u64 = 4_000_000;
+const MIN_GAS: u64 = 2_000_000;
 /// Skip small inputs, including high-gas calls with no batch arguments.
-const MIN_INPUT: usize = 2_048;
+const MIN_INPUT: usize = 256;
 /// Read the initial cold slots normally to resolve proxies and common early contract checks.
 const COLD_PREFIX: usize = 8;
 /// Bound speculative I/O even when the probe follows a different branch than execution.
@@ -184,7 +184,7 @@ mod tests {
         tx.gas_limit -= 1;
         assert!(!reserve(&tx, &mut budget));
         tx.gas_limit += 1;
-        tx.input = Bytes::new();
+        tx.input = Bytes::from(vec![0; MIN_INPUT - 1]);
         assert!(!reserve(&tx, &mut budget));
         assert_eq!(budget, MIN_GAS);
         tx.input = Bytes::from(vec![0; MIN_INPUT]);
