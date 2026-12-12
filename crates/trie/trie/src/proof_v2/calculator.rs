@@ -18,14 +18,17 @@ use alloy_rlp::Encodable;
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
-    prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, ProofTrieNode, ProofV2Target,
-    RlpNode, TrieNode,
+    prefix_set::PrefixSet, root::storage_root, BranchNode, BranchNodeMasks, Nibbles, ProofTrieNode,
+    ProofV2Target, RlpNode, TrieNode, EMPTY_ROOT_HASH,
 };
 use std::{cmp::Ordering, sync::Arc};
 use tracing::{error, instrument, trace};
 
 /// Number of bytes to pre-allocate for [`ProofCalculator`]'s `rlp_encode_buf` field.
 const RLP_ENCODE_BUF_SIZE: usize = 1024;
+
+/// Maximum number of sorted slots to hash directly before using cached storage branches.
+const SMALL_STORAGE_SLOTS: usize = 4;
 
 /// A proof calculator that generates Merkle proofs from leaf data and cached branch hashes.
 ///
@@ -1642,10 +1645,28 @@ where
 
     /// Calculates the storage root hash of the account at `hashed_address`.
     pub fn storage_root(&mut self, hashed_address: B256) -> Result<B256, StateProofError> {
-        let root_node = self.storage_root_node(hashed_address)?;
-        Ok(self
-            .compute_root_hash(core::slice::from_ref(&root_node))?
-            .expect("storage_root_node returns a node at empty path"))
+        // Account proofs need only the hash for sibling accounts. Probe for an empty trie
+        // and keep a few adjacent slots to avoid a separate storage trie lookup.
+        self.hashed_cursor.set_hashed_address(hashed_address);
+        let Some(first) = self.hashed_cursor.seek(B256::ZERO)? else { return Ok(EMPTY_ROOT_HASH) };
+        let mut slots = [first; SMALL_STORAGE_SLOTS];
+        let mut len = 1;
+        while let Some(slot) = self.hashed_cursor.next()? {
+            if len == slots.len() {
+                // The probe did not exhaust storage. root_node rewinds both cursors.
+                self.trie_cursor.set_hashed_address(hashed_address);
+                let root_node = self.root_node(&mut StorageValueEncoder)?;
+                return self.compute_root_hash(core::slice::from_ref(&root_node))?.ok_or_else(|| {
+                    StateProofError::TrieInconsistency(
+                        "storage root node has a nonempty path".to_string(),
+                    )
+                })
+            }
+            slots[len] = slot;
+            len += 1;
+        }
+
+        Ok(storage_root(slots[..len].iter().copied()))
     }
 }
 
@@ -1859,7 +1880,7 @@ mod tests {
         prefix_set::{PrefixSet, PrefixSetMut},
         proof::ProofRetainer,
         updates::TrieUpdatesSorted,
-        HashBuilder, HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
+        HashBuilder, HashedPostState, HashedStorage, ProofV2TargetParent,
     };
     use std::collections::BTreeMap;
 
@@ -2286,6 +2307,7 @@ mod tests {
                 let proof = calculator.storage_proof(harness.hashed_address(), &mut targets).unwrap();
 
                 prop_assert_eq!(calculator.compute_root_hash(&proof).unwrap(), Some(expected_root));
+                prop_assert_eq!(calculator.storage_root(harness.hashed_address()).unwrap(), expected_root);
             }
         }
     }
@@ -3504,6 +3526,44 @@ mod tests {
                     assert_eq!(root, (!parent.is_known()).then(|| harness.original_root()));
                     harness.assert_proof(targets).expect("Proof generation failed");
                 }
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn storage_root_only_seeks_trie_for_large_storage() {
+        let storage = (0..=SMALL_STORAGE_SLOTS)
+            .map(|i| (B256::from(U256::from(i)), U256::MAX - U256::from(i)))
+            .collect::<BTreeMap<_, _>>();
+        let harness = TrieTestHarness::new(storage);
+        let storage = harness.storage();
+        let address = harness.hashed_address();
+        let trie_factory = harness.trie_cursor_factory();
+        for remaining in 0..=storage.len() {
+            let removed = storage.keys().skip(remaining);
+            let prefixes = PrefixSetMut::from(removed.clone().map(Nibbles::unpack)).freeze();
+            let changes = removed.map(|key| (*key, U256::ZERO));
+            let overlay =
+                HashedPostState::from_hashed_storage(address, HashedStorage::from_iter(changes))
+                    .into_sorted();
+            trie_factory.visited_storage_keys(address).clear();
+            let trie_cursor = trie_factory.storage_trie_cursor(address).unwrap();
+            let hashed_cursor = HashedPostStateCursor::new_storage(
+                harness.hashed_cursor_factory().hashed_storage_cursor(address).unwrap(),
+                &overlay,
+                address,
+            );
+            let mut calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor)
+                .with_prefix_set(prefixes);
+            let expected = crate::test_utils::storage_root_prehashed(
+                storage.iter().take(remaining).map(|(k, v)| (*k, *v)),
+            );
+            for _ in 0..2 {
+                assert_eq!(calculator.storage_root(address).unwrap(), expected);
+                assert_eq!(
+                    trie_factory.visited_storage_keys(address).is_empty(),
+                    remaining <= SMALL_STORAGE_SLOTS,
+                );
             }
         }
     }
