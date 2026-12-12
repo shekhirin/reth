@@ -407,6 +407,7 @@ where
 
                 // Prewarming disables nonce and balance checks, so a reusable result must also show
                 // that the caller would have passed them.
+                let _in_flight = results.start(index);
                 let speculative = SpeculativeTx::new(*tx.signer(), tx.tx());
                 // Clear evm2's read-through overlay so every read reaches the recording database
                 // and sees the latest prediction. The provider retains the shared warm cache.

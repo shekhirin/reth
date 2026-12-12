@@ -3,8 +3,9 @@
 //! Prewarm workers execute block transactions in parallel against the parent state and record
 //! every account and storage value a transaction reads from the database. When sequential
 //! execution reaches a transaction whose recorded reads still match the current state, it commits
-//! the prewarm result instead of executing the transaction again. Missing or stale results fall
-//! back to normal execution, which never waits for prewarming.
+//! the prewarm result instead of executing the transaction again. If a worker is already
+//! executing the transaction, it can briefly wait for that first result. It never waits for
+//! queued work or refreshes. Missing and stale results fall back to normal execution.
 //!
 //! Most conflicts between transactions are balance changes, such as fee credits to the block
 //! beneficiary or value transfers to popular contracts. A transaction that never observes an
@@ -37,10 +38,18 @@ use evm2::{
 };
 use reth_concurrency::sync::{
     atomic::{AtomicUsize, Ordering},
+    channel,
     dashmap::DashMap,
     parking_lot::{Mutex, RwLock},
+    time::{Duration, Instant},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+/// Bound the committer's total wait for in-flight transactions per block, even if workers stall.
+const BLOCK_WAIT_BUDGET: Duration = Duration::from_millis(20);
+
+/// Bound how much of the budget any one transaction can consume.
+const MAX_TX_WAIT: Duration = Duration::from_millis(4);
 
 /// Balances above this are compared exactly, so that applying balance changes cannot overflow.
 const MAX_REBASED_BALANCE: U256 = U256::from_limbs([u64::MAX, u64::MAX, 0, 0]);
@@ -78,6 +87,8 @@ pub(crate) struct PrewarmResults<T: EvmTypes> {
     slots: Box<[Mutex<ResultSlot<T>>]>,
     /// Writes predicted by the stored results.
     predicted: Arc<PredictedState>,
+    /// Only the ordered committer spends this budget, and only on an in-flight miss.
+    wait_remaining: Mutex<Duration>,
 }
 
 /// Prewarm state of a transaction in [`PrewarmResults`].
@@ -85,6 +96,8 @@ pub(crate) struct PrewarmResults<T: EvmTypes> {
 enum ResultSlot<T: EvmTypes> {
     /// Prewarming has not executed the transaction.
     Empty,
+    /// A worker started the first execution. Dropping the sender wakes the committer, if any.
+    Running(Option<channel::Sender<()>>),
     /// A result that may be reused.
     Ready(Box<PrewarmedTx<T>>),
     /// A result that cannot be reused, with the reads it depends on.
@@ -94,18 +107,46 @@ enum ResultSlot<T: EvmTypes> {
     Executed,
 }
 
+/// Releases the committer even if a worker exits without publishing a result.
+pub(super) struct InFlight<'a, T: EvmTypes>(&'a Mutex<ResultSlot<T>>);
+
+impl<T: EvmTypes> Drop for InFlight<'_, T> {
+    fn drop(&mut self) {
+        let mut slot = self.0.lock();
+        if matches!(*slot, ResultSlot::Running(_)) {
+            *slot = ResultSlot::Empty;
+        }
+    }
+}
+
 impl<T: EvmTypes> PrewarmResults<T> {
     /// Creates empty result slots for `transaction_count` transactions.
     pub(crate) fn new(transaction_count: usize) -> Self {
         Self {
             slots: (0..transaction_count).map(|_| Mutex::new(ResultSlot::Empty)).collect(),
             predicted: Arc::default(),
+            wait_remaining: Mutex::new(BLOCK_WAIT_BUDGET),
         }
     }
 
     /// Returns the writes predicted by the stored results.
     pub(super) const fn predicted(&self) -> &Arc<PredictedState> {
         &self.predicted
+    }
+
+    /// Mark only work already running. The first transaction has no head start, and a
+    /// refresh must leave the previous result available to the committer.
+    pub(super) fn start(&self, index: usize) -> Option<InFlight<'_, T>> {
+        if index == 0 {
+            return None
+        }
+        let cell = self.slots.get(index)?;
+        let mut slot = cell.lock();
+        if !matches!(*slot, ResultSlot::Empty) {
+            return None
+        }
+        *slot = ResultSlot::Running(None);
+        Some(InFlight(cell))
     }
 
     /// Stores the prewarm result of the transaction at `index` and publishes its writes if
@@ -192,7 +233,7 @@ impl<T: EvmTypes> PrewarmResults<T> {
                 self.predicted.retract(index, &previous.result.pending_state)
             }
             ResultSlot::Executed => return,
-            ResultSlot::Empty | ResultSlot::Unusable(_) => {}
+            ResultSlot::Empty | ResultSlot::Running(_) | ResultSlot::Unusable(_) => {}
         }
         *slot = f(&self.predicted);
     }
@@ -206,7 +247,7 @@ impl<T: EvmTypes> PrewarmResults<T> {
             ResultSlot::Empty => return true,
             ResultSlot::Ready(tx) => &tx.reads,
             ResultSlot::Unusable(reads) => reads,
-            ResultSlot::Executed => return false,
+            ResultSlot::Running(_) | ResultSlot::Executed => return false,
         };
         !reads.matches(&self.predicted, index)
     }
@@ -221,15 +262,32 @@ impl<T: EvmTypes> PrewarmResults<T> {
         index: usize,
         db: &mut DB,
     ) -> Result<Result<TxResultWithState<T>, ReuseMiss>, evm2::DatabaseError> {
-        let Some(slot) = self.slots.get(index) else { return Ok(Err(ReuseMiss::Missing)) };
-        let mut slot = slot.lock();
+        let Some(cell) = self.slots.get(index) else { return Ok(Err(ReuseMiss::Missing)) };
+        let mut slot = cell.lock();
+        if let ResultSlot::Running(waiter @ None) = &mut *slot {
+            let mut remaining = self.wait_remaining.lock();
+            if !remaining.is_zero() {
+                // Register under the publishing lock so a worker cannot finish between
+                // observing Running and subscribing. Never hold this slot while waiting.
+                let (tx, rx) = channel::bounded(1);
+                *waiter = Some(tx);
+                drop(slot);
+                let start = Instant::now();
+                let timeout = MAX_TX_WAIT.min(*remaining);
+                // Both completion (disconnect) and timeout require a fresh read of the slot.
+                let _wake = rx.recv_timeout(timeout);
+                *remaining = remaining.saturating_sub(start.elapsed());
+                drop(remaining);
+                slot = cell.lock();
+            }
+        }
         let mut tx = match core::mem::replace(&mut *slot, ResultSlot::Executed) {
             ResultSlot::Ready(tx) => tx,
             ResultSlot::Unusable(reads) => {
                 *slot = ResultSlot::Unusable(reads);
                 return Ok(Err(ReuseMiss::Stale))
             }
-            previous @ (ResultSlot::Empty | ResultSlot::Executed) => {
+            previous @ (ResultSlot::Empty | ResultSlot::Running(_) | ResultSlot::Executed) => {
                 *slot = previous;
                 return Ok(Err(ReuseMiss::Missing))
             }
@@ -1108,6 +1166,7 @@ mod tests {
         evm::{CacheDB, EmptyDB},
         BaseEvmTypes, SpecId,
     };
+    use reth_concurrency::sync::thread;
     use reth_errors::ProviderError;
     use reth_ethereum_primitives::{Receipt, Transaction, TransactionSigned};
     use reth_evm::{BlockExecutor, BlockExecutorFactory, ConfigureEvm, Evm, EvmFor};
@@ -1888,5 +1947,78 @@ mod tests {
         let mut balances = BalanceTracker { read_failed: true, ..Default::default() };
         let tx = tx(1, 0, NOOP, 0);
         assert!(reads.finish(&mut balances, SpeculativeTx::new(tx.signer(), tx.inner())).is_err());
+    }
+
+    #[reth_concurrency::test]
+    fn first_speculation_is_released_on_abort() {
+        let results = Results::new(2);
+        assert!(results.start(0).is_none());
+        assert!(results.start(2).is_none());
+        let started = results.start(1).unwrap();
+        assert!(!results.needs_refresh(1));
+        assert!(results.start(1).is_none());
+        let (tx, rx) = channel::bounded(1);
+        *results.slots[1].lock() = ResultSlot::Running(Some(tx));
+        drop(started);
+        assert_eq!(rx.try_recv(), Err(channel::TryRecvError::Disconnected));
+        assert!(results.needs_refresh(1));
+    }
+
+    #[reth_concurrency::test]
+    fn waiting_for_a_worker_never_bypasses_read_validation() {
+        let txs = [tx(1, 0, NOOP, 1), tx(2, 0, COUNTER, 1)];
+        for stale in [false, true] {
+            let ready = Prewarm::new(&txs, &[1]);
+            let published =
+                core::mem::replace(&mut *ready.results.slots[1].lock(), ResultSlot::Empty);
+            let results = Results::new(2);
+            let started = results.start(1).unwrap();
+            let mut db = parent_state();
+            if stale {
+                db.insert_account_storage(&COUNTER, &U256::ZERO, &U256::from(23));
+            }
+            // Exercise the normal publication path after registering the wait.
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        assert!(Instant::now() < deadline, "committer did not register");
+                        match &*results.slots[1].lock() {
+                            ResultSlot::Running(Some(_)) => break,
+                            ResultSlot::Running(None) => {}
+                            _ => panic!("worker result was not pending"),
+                        }
+                        thread::yield_now();
+                    }
+                    results.set(1, |_| published);
+                    drop(started);
+                });
+                let mut outcome = results.take_valid(1, &mut db).unwrap().map(drop);
+                worker.join().unwrap();
+                // If the OS descheduled the worker for the full budget, check the late
+                // publication against the same state.
+                if outcome == Err(ReuseMiss::Missing) {
+                    outcome = results.take_valid(1, &mut db).unwrap().map(drop);
+                }
+                assert_eq!(outcome, if stale { Err(ReuseMiss::Stale) } else { Ok(()) });
+            });
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn execution_wins_after_wait_budget_runs_out() {
+        let results = Results::new(3);
+        *results.wait_remaining.lock() = Duration::from_micros(1);
+        let started = results.start(1).unwrap();
+        let mut db = parent_state();
+        assert_eq!(results.take_valid(1, &mut db).unwrap().map(drop), Err(ReuseMiss::Missing));
+        assert!(results.wait_remaining.lock().is_zero());
+        results.publish_executed(1, &PendingState::default());
+        results.reject(1, ReadSet::default());
+        drop(started);
+        assert!(matches!(*results.slots[1].lock(), ResultSlot::Executed));
+        let _other = results.start(2).unwrap();
+        assert_eq!(results.take_valid(2, &mut db).unwrap().map(drop), Err(ReuseMiss::Missing));
+        assert!(matches!(*results.slots[2].lock(), ResultSlot::Running(None)));
     }
 }
