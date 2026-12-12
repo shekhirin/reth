@@ -34,7 +34,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, Instrument, Span};
 
 #[cfg(feature = "rayon")]
-use crate::pool::{build_pool_with_panic_handler, BlockingTaskGuard, BlockingTaskPool, WorkerPool};
+use crate::{
+    pool::{build_pool_with_panic_handler, BlockingTaskGuard, BlockingTaskPool, WorkerPool},
+    ProofWorkerPool,
+};
 #[cfg(feature = "rayon")]
 use reth_concurrency::sync::{
     rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder},
@@ -99,7 +102,7 @@ impl TokioConfig {
     }
 }
 
-/// Configuration for the rayon thread pools.
+/// Configuration for the Rayon and blocking proof worker pools.
 #[derive(Debug, Clone)]
 #[cfg(feature = "rayon")]
 pub struct RayonConfig {
@@ -324,10 +327,13 @@ struct RuntimeInner {
     blocking_guard: BlockingTaskGuard,
     /// Proof storage worker pool (trie storage proof computation).
     #[cfg(feature = "rayon")]
-    proof_storage_worker_pool: WorkerPool,
+    proof_storage_worker_pool: ProofWorkerPool,
     /// Proof account worker pool (trie account proof computation).
     #[cfg(feature = "rayon")]
-    proof_account_worker_pool: WorkerPool,
+    proof_account_worker_pool: ProofWorkerPool,
+    /// Maintains a common enqueue order across the two named proof worker queues.
+    #[cfg(feature = "rayon")]
+    proof_submission: parking_lot::Mutex<()>,
     /// Proof storage worker thread count the operator configured explicitly, if any.
     #[cfg(feature = "rayon")]
     proof_storage_worker_threads_override: Option<usize>,
@@ -425,14 +431,35 @@ impl Runtime {
 
     /// Get the proof storage worker pool.
     #[cfg(feature = "rayon")]
-    pub fn proof_storage_worker_pool(&self) -> &WorkerPool {
+    pub fn proof_storage_worker_pool(&self) -> &ProofWorkerPool {
         &self.0.proof_storage_worker_pool
     }
 
     /// Get the proof account worker pool.
     #[cfg(feature = "rayon")]
-    pub fn proof_account_worker_pool(&self) -> &WorkerPool {
+    pub fn proof_account_worker_pool(&self) -> &ProofWorkerPool {
         &self.0.proof_account_worker_pool
+    }
+
+    /// Queues a block's storage and account broadcasts on their dedicated blocking tasks.
+    ///
+    /// Both queues must see concurrent blocks in the same order: a block may need results
+    /// from both pools before it can release either. The lock covers submission, not execution.
+    #[cfg(feature = "rayon")]
+    pub fn spawn_proof_workers(
+        &self,
+        storage: impl FnOnce(&ProofWorkerPool) + Send + 'static,
+        account: impl FnOnce(&ProofWorkerPool) + Send + 'static,
+    ) {
+        let _submission = self.0.proof_submission.lock();
+        let rt = self.clone();
+        self.spawn_blocking_named("storage-workers", move || {
+            storage(rt.proof_storage_worker_pool())
+        });
+        let rt = self.clone();
+        self.spawn_blocking_named("account-workers", move || {
+            account(rt.proof_account_worker_pool())
+        });
     }
 
     /// Returns the proof storage worker thread count the operator configured explicitly, if any.
@@ -1145,14 +1172,14 @@ impl RuntimeBuilder {
                 .proof_storage_worker_threads_override()
                 .unwrap_or(default_proof_worker_threads);
             let proof_storage_worker_pool =
-                WorkerPool::new(proof_storage_worker_threads, "proof-strg");
+                ProofWorkerPool::new(proof_storage_worker_threads, "proof-strg");
 
             let proof_account_worker_threads = config
                 .rayon
                 .proof_account_worker_threads_override()
                 .unwrap_or(default_proof_worker_threads);
             let proof_account_worker_pool =
-                WorkerPool::new(proof_account_worker_threads, "proof-acct");
+                ProofWorkerPool::new(proof_account_worker_threads, "proof-acct");
 
             let prewarming_threads = config.rayon.prewarming_threads.unwrap_or(default_threads);
             let prewarming_pool = Arc::new(WorkerPool::new(prewarming_threads, "prewarm"));
@@ -1223,6 +1250,8 @@ impl RuntimeBuilder {
             proof_storage_worker_pool,
             #[cfg(feature = "rayon")]
             proof_account_worker_pool,
+            #[cfg(feature = "rayon")]
+            proof_submission: parking_lot::Mutex::new(()),
             #[cfg(feature = "rayon")]
             proof_storage_worker_threads_override: config
                 .rayon
