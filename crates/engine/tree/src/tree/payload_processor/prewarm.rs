@@ -25,10 +25,10 @@ use crate::{
     },
     FastInstant as Instant,
 };
-use alloy_consensus::transaction::TxHashRef;
+use alloy_consensus::{transaction::TxHashRef, Transaction};
 use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::eip4895::Withdrawal;
-use alloy_primitives::keccak256;
+use alloy_eips::{eip2930::AccessList, eip4895::Withdrawal};
+use alloy_primitives::{keccak256, map::HashSet, Address, StorageKey};
 use evm2::evm::Database;
 use metrics::{Counter, Gauge, Histogram};
 use reth_concurrency::sync::{
@@ -66,6 +66,15 @@ const REFRESH_WINDOW: usize = 64;
 
 /// How often refreshing checks whether block execution published actual writes.
 const REFRESH_POLL_INTERVAL: Duration = Duration::from_micros(50);
+
+/// Small EIP-2930 lists do not warrant extra jobs alongside transaction execution.
+const MIN_ACCESS_LIST_SLOTS: usize = 128;
+
+/// Bound speculative storage reads per block, including for unvalidated payloads.
+const MAX_ACCESS_LIST_SLOTS: usize = 2048;
+
+/// Leave workers available for other transactions while one large call is running.
+const MAX_ACCESS_LIST_WORKERS: usize = 8;
 
 /// Determines the prewarming mode: transaction-based, BAL-based, or skipped.
 ///
@@ -185,6 +194,8 @@ where
                 let pool = WorkerStatefulPool::new(pool);
                 let pool = &pool;
                 pool.in_place_scope(|s| {
+                    let mut hinted = HashSet::default();
+                    let workers = (pool.num_threads() / 2).min(MAX_ACCESS_LIST_WORKERS);
                     while let Ok((index, tx)) = pending.recv() {
                         if ctx.should_stop() {
                             trace!(
@@ -214,6 +225,15 @@ where
                         if seeded.is_some() {
                             ctx.metrics.seeded_transactions.increment(1);
                         }
+                        // Seeded transactions already load their exact read sets.
+                        let batches = if seeded.is_none() &&
+                            ctx.saved_cache.is_some() &&
+                            let Some(list) = tx.tx().access_list()
+                        {
+                            access_list_batches(list, &mut hinted, workers)
+                        } else {
+                            Vec::new()
+                        };
                         let parent_span = Span::current();
                         s.spawn(move |_| {
                             let _enter = trace_span!(
@@ -232,6 +252,13 @@ where
                                 state_root_hint_stream,
                             );
                         });
+                        for batch in batches {
+                            let span = Span::current();
+                            s.spawn(move |_| {
+                                let _enter = span.enter();
+                                ctx.prewarm_access_list(pool, index, batch);
+                            });
+                        }
                     }
 
                     // Send withdrawal prefetch targets after all transactions dispatched
@@ -827,6 +854,37 @@ where
         PrewarmEvmState { evm: Some(evm), recording }
     }
 
+    /// Read through the same cached database as transaction prewarming. No transaction is
+    /// recording on this worker, and reuse clears the local overlay before recording reads.
+    fn prewarm_access_list(
+        &self,
+        pool: &WorkerStatefulPool,
+        index: usize,
+        batch: Vec<(Address, StorageKey)>,
+    ) {
+        let stale = || self.should_stop() || index < self.executed_tx_index.load(Ordering::Relaxed);
+        if stale() {
+            return
+        }
+
+        pool.get_or_init(
+            || self.evm_for_ctx(),
+            |state| {
+                let Some(evm) = &mut state.evm else { return };
+                let db = evm.state_db_mut();
+                for (address, key) in batch {
+                    if stale() {
+                        break
+                    }
+                    if let Err(err) = db.get_storage(&address, &key.into()) {
+                        trace!(target: "engine::tree::payload_processor::prewarm", %err, "Failed to prewarm access list storage");
+                        break
+                    }
+                }
+            },
+        );
+    }
+
     /// Creates a prewarm EVM, caching precompile results unless the cache is disabled.
     ///
     /// Prewarming does not record precompile cache metrics.
@@ -961,6 +1019,36 @@ where
     }
 }
 
+/// Stripe large EIP-2930 lists across workers, starting from the end to avoid racing the
+/// transaction on its first reads. Deduplicate hints, not the list used for intrinsic gas.
+fn access_list_batches(
+    list: &AccessList,
+    hinted: &mut HashSet<(Address, StorageKey)>,
+    workers: usize,
+) -> Vec<Vec<(Address, StorageKey)>> {
+    if workers == 0 ||
+        hinted.len() >= MAX_ACCESS_LIST_SLOTS ||
+        list.len() > MAX_ACCESS_LIST_SLOTS ||
+        list.storage_keys_count() < MIN_ACCESS_LIST_SLOTS
+    {
+        return Vec::new()
+    }
+
+    let mut batches = vec![Vec::new(); workers];
+    for (i, slot) in list
+        .iter()
+        .flat_map(|item| item.storage_keys.iter().map(|&key| (item.address, key)))
+        .rev()
+        .take(MAX_ACCESS_LIST_SLOTS - hinted.len())
+        .filter(|&slot| hinted.insert(slot))
+        .enumerate()
+    {
+        batches[i % workers].push(slot);
+    }
+    batches.retain(|batch| !batch.is_empty());
+    batches
+}
+
 /// Returns [`MultiProofTargetsV2`] for withdrawal addresses.
 ///
 /// Withdrawals only modify account balances (no storage), so the targets contain
@@ -1041,10 +1129,13 @@ mod tests {
 
     use super::*;
     use crate::tree::payload_processor::{CacheTaskHandle, PayloadHandle};
-    use alloy_consensus::{transaction::Recovered, TxLegacy};
-    use alloy_eips::eip7702::constants::EIP7702_CLEARED_DELEGATION;
-    use alloy_primitives::{Address, Signature, TxKind, B256, U256};
-    use evm2::{evm::EmptyDB, BaseEvmTypes};
+    use alloy_consensus::{transaction::Recovered, TxEip2930, TxLegacy};
+    use alloy_eips::{eip2930::AccessListItem, eip7702::constants::EIP7702_CLEARED_DELEGATION};
+    use alloy_primitives::{Signature, TxKind, B256, U256};
+    use evm2::{
+        evm::{CacheDB, EmptyDB},
+        BaseEvmTypes,
+    };
     use reth_chainspec::ChainSpec;
     use reth_concurrency::sync::{
         channel,
@@ -1163,8 +1254,55 @@ mod tests {
         assert!(!state.account_changes().any(|a| a.address == Address::repeat_byte(0xa)));
     }
 
+    #[test]
+    fn access_list_batches_deduplicate_across_transactions_and_bound_work() {
+        let mut hinted = HashSet::default();
+        let list = |address, len| {
+            AccessList(vec![AccessListItem {
+                address,
+                storage_keys: (0..len).map(|i| B256::from(U256::from(i))).collect(),
+            }])
+        };
+        let a = Address::repeat_byte(1);
+        let b = Address::repeat_byte(2);
+        let small = list(a, MIN_ACCESS_LIST_SLOTS - 1);
+        assert!(access_list_batches(&small, &mut hinted, 2).is_empty());
+        let large = list(a, MIN_ACCESS_LIST_SLOTS);
+        assert!(access_list_batches(&large, &mut hinted, 0).is_empty());
+        let oversized = AccessList(vec![AccessListItem::default(); MAX_ACCESS_LIST_SLOTS + 1]);
+        assert!(access_list_batches(&oversized, &mut hinted, 2).is_empty());
+        assert!(hinted.is_empty());
+
+        let mut duplicates = large.clone();
+        duplicates.0.extend_from_slice(&large);
+        let batches = access_list_batches(&duplicates, &mut hinted, 2);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), MIN_ACCESS_LIST_SLOTS / 2);
+        assert_eq!(batches[1].len(), MIN_ACCESS_LIST_SLOTS / 2);
+        assert_eq!(batches[0][0], (a, *large[0].storage_keys.last().unwrap()));
+        assert!(access_list_batches(&large, &mut hinted, 2).is_empty());
+
+        let other = list(b, MAX_ACCESS_LIST_SLOTS + 1);
+        let batches = access_list_batches(&other, &mut hinted, 2);
+        assert_eq!(
+            batches.into_iter().flatten().count(),
+            MAX_ACCESS_LIST_SLOTS - MIN_ACCESS_LIST_SLOTS
+        );
+        assert_eq!(hinted.len(), MAX_ACCESS_LIST_SLOTS);
+        assert!(access_list_batches(&other, &mut hinted, 2).is_empty());
+    }
+
     #[reth_concurrency::test]
     fn transaction_prewarm_releases_worker_cache_before_cache_task_finishes() {
+        check_access_list_prewarm(false);
+    }
+
+    #[reth_concurrency::test]
+    fn access_list_hints_do_not_become_reuse_dependencies() {
+        check_access_list_prewarm(true);
+    }
+
+    fn check_access_list_prewarm(reuse: bool) {
         let runtime = Runtime::test();
         let saved = SavedCache::new(B256::ZERO, crate::tree::ExecutionCache::new(1_000));
         let mut ctx = test_prewarm_context(saved.clone(), Gauge::noop());
@@ -1172,6 +1310,10 @@ mod tests {
         provider.enable_database_provider();
         provider.add_header(B256::ZERO, Default::default());
         provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
+        let contract = Address::repeat_byte(3);
+        let key = B256::with_last_byte(7);
+        let results = reuse.then(|| Arc::new(PrewarmResults::new(1)));
+        ctx.prewarm_results = results.clone();
         ctx.provider = OverlayStateProviderFactory::new(
             provider,
             OverlayManager::default().overlay_builder(B256::ZERO),
@@ -1179,8 +1321,13 @@ mod tests {
         assert!(ctx.evm_for_ctx().evm.is_some());
         let tx = Recovered::new_unchecked(
             TransactionSigned::new_unhashed(
-                TxLegacy {
-                    gas_limit: 21_000,
+                TxEip2930 {
+                    chain_id: 1,
+                    gas_limit: 500_000,
+                    access_list: AccessList(vec![AccessListItem {
+                        address: contract,
+                        storage_keys: vec![key; MIN_ACCESS_LIST_SLOTS],
+                    }]),
                     to: TxKind::Call(Address::repeat_byte(2)),
                     ..Default::default()
                 }
@@ -1200,6 +1347,18 @@ mod tests {
             task.actions_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             PrewarmTaskEvent::FinishedTxExecution { executed_transactions: 1 }
         ));
+
+        // The transfer never reads this slot. Its parent value must be cached, but must
+        // not become a dependency when validating the result against a different database.
+        assert_eq!(
+            saved.cache().get_or_try_insert_storage_with(contract, key, || Err(())),
+            Ok(reth_execution_cache::CachedStatus::Cached(U256::ZERO)),
+        );
+        if let Some(results) = results {
+            let mut changed = CacheDB::new(EmptyDB::default());
+            changed.insert_account_storage(&contract, &key.into(), &U256::from(42));
+            assert_eq!(results.take_valid(0, &mut changed).unwrap().map(drop), Ok(()));
+        }
 
         // The dispatcher can still be dropping its context after sending completion. The cache
         // task remains alive, but its workers must no longer retain any cache references.
