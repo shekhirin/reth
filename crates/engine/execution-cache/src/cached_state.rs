@@ -1,9 +1,7 @@
 //! Execution cache implementation for block processing.
+use self::storage::StorageCache;
 use crate::TxPoolPrewarmCacheSnapshot;
-use alloy_primitives::{
-    map::{DefaultHashBuilder, FbBuildHasher},
-    Address, StorageKey, StorageValue, B256,
-};
+use alloy_primitives::{map::FbBuildHasher, Address, StorageKey, StorageValue, B256};
 use fixed_cache::{AnyRef, CacheConfig, Stats, StatsHandler};
 use metrics::{Counter, Gauge, Histogram};
 use reth_concurrency::sync::{
@@ -17,6 +15,8 @@ use reth_storage_api::EvmStateProvider;
 use reth_trie_common::bundle_state::BundleState;
 use std::{cell::Cell, fmt, sync::Arc, time::Duration};
 use tracing::{debug_span, instrument, trace, warn};
+
+mod storage;
 
 /// Alignment in bytes for entries in the fixed-cache.
 ///
@@ -57,7 +57,7 @@ const ESTIMATED_AVG_CODE_SIZE: usize = 8 * 1024;
 const CODE_CACHE_ENTRY_SIZE: usize =
     fixed_cache_key_size_with_value::<Address>(ESTIMATED_AVG_CODE_SIZE);
 
-/// Size in bytes of a single storage cache entry.
+/// Keep the storage allocation within its previous rounded fixed-cache budget.
 const STORAGE_CACHE_ENTRY_SIZE: usize =
     fixed_cache_entry_size::<(Address, StorageKey), StorageValue>();
 
@@ -70,8 +70,8 @@ impl CacheConfig for EpochCacheConfig {
     const EPOCHS: bool = true;
 }
 
-/// Type alias for the fixed-cache used for accounts and storage.
-type FixedCache<K, V, H = DefaultHashBuilder> = fixed_cache::Cache<K, V, H, EpochCacheConfig>;
+/// Type alias for the fixed-cache used for accounts and bytecodes.
+type FixedCache<K, V, H> = fixed_cache::Cache<K, V, H, EpochCacheConfig>;
 
 /// A wrapper of a state provider and a shared cache.
 ///
@@ -743,7 +743,7 @@ impl CacheStats {
     }
 }
 
-/// A stats handler for fixed-cache that tracks collisions and size.
+/// Tracks collisions and size for the execution caches.
 ///
 /// Note: Hits and misses are tracked directly by the [`CachedStateProvider`] via
 /// [`CachedStateMetrics`], not here. The stats handler is used for:
@@ -752,7 +752,7 @@ impl CacheStats {
 ///
 /// ## Size Tracking
 ///
-/// Size is tracked via `on_insert` and `on_remove` callbacks:
+/// Storage updates the counters directly. The fixed caches use callbacks:
 /// - `on_insert`: increment size only when inserting into an empty bucket (no eviction)
 /// - `on_remove`: always decrement size
 ///
@@ -960,16 +960,13 @@ struct ExecutionCacheInner {
     code_cache: FixedCache<B256, Option<Bytecode>, FbBuildHasher<32>>,
 
     /// Flat storage cache: maps `(Address, StorageKey)` to storage value.
-    storage_cache: FixedCache<(Address, StorageKey), StorageValue>,
+    storage_cache: StorageCache,
 
     /// Cache for basic account information (nonce, balance, code hash).
     account_cache: FixedCache<Address, Option<Account>, FbBuildHasher<20>>,
 
     /// Stats handler for the code cache (shared with the cache via [`Stats`]).
     code_stats: Arc<CacheStatsHandler>,
-
-    /// Stats handler for the storage cache (shared with the cache via [`Stats`]).
-    storage_stats: Arc<CacheStatsHandler>,
 
     /// Stats handler for the account cache (shared with the cache via [`Stats`]).
     account_stats: Arc<CacheStatsHandler>,
@@ -1010,18 +1007,15 @@ impl ExecutionCache {
         let account_capacity = Self::bytes_to_entries(account_cache_size, ACCOUNT_CACHE_ENTRY_SIZE);
 
         let code_stats = Arc::new(CacheStatsHandler::new(code_capacity));
-        let storage_stats = Arc::new(CacheStatsHandler::new(storage_capacity));
         let account_stats = Arc::new(CacheStatsHandler::new(account_capacity));
 
         Self(Arc::new(ExecutionCacheInner {
             code_cache: FixedCache::new(code_capacity, FbBuildHasher::<32>::default())
                 .with_stats(Some(Stats::new(code_stats.clone()))),
-            storage_cache: FixedCache::new(storage_capacity, DefaultHashBuilder::default())
-                .with_stats(Some(Stats::new(storage_stats.clone()))),
+            storage_cache: StorageCache::new(storage_capacity * STORAGE_CACHE_ENTRY_SIZE),
             account_cache: FixedCache::new(account_capacity, FbBuildHasher::<20>::default())
                 .with_stats(Some(Stats::new(account_stats.clone()))),
             code_stats,
-            storage_stats,
             account_stats,
             selfdestruct_encountered: Once::new(),
         }))
@@ -1058,17 +1052,7 @@ impl ExecutionCache {
         key: StorageKey,
         f: impl FnOnce() -> Result<StorageValue, E>,
     ) -> Result<CachedStatus<StorageValue>, E> {
-        let mut miss = false;
-        let result = self.0.storage_cache.get_or_try_insert_with((address, key), |_| {
-            miss = true;
-            f()
-        })?;
-
-        if miss {
-            Ok(CachedStatus::NotCached(result))
-        } else {
-            Ok(CachedStatus::Cached(result))
-        }
+        self.0.storage_cache.get_or_try_insert_with((address, key), f)
     }
 
     /// Gets account from cache, or inserts using the provided function.
@@ -1209,7 +1193,6 @@ impl ExecutionCache {
         self.0.storage_cache.clear();
         self.0.account_cache.clear();
 
-        self.0.storage_stats.reset_size();
         self.0.account_stats.reset_size();
     }
 
@@ -1221,10 +1204,10 @@ impl ExecutionCache {
         metrics.code_cache_collisions.set(self.0.code_stats.collisions() as f64);
         self.0.code_stats.reset_stats();
 
-        metrics.storage_cache_size.set(self.0.storage_stats.size() as f64);
-        metrics.storage_cache_capacity.set(self.0.storage_stats.capacity() as f64);
-        metrics.storage_cache_collisions.set(self.0.storage_stats.collisions() as f64);
-        self.0.storage_stats.reset_stats();
+        metrics.storage_cache_size.set(self.0.storage_cache.stats.size() as f64);
+        metrics.storage_cache_capacity.set(self.0.storage_cache.stats.capacity() as f64);
+        metrics.storage_cache_collisions.set(self.0.storage_cache.stats.collisions() as f64);
+        self.0.storage_cache.stats.reset_stats();
 
         metrics.account_cache_size.set(self.0.account_stats.size() as f64);
         metrics.account_cache_capacity.set(self.0.account_stats.capacity() as f64);
