@@ -35,7 +35,7 @@ use reth_concurrency::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     channel::mpsc::{self, channel, Receiver, Sender},
     rayon::prelude::*,
-    thread,
+    thread, OnceLock,
 };
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, ConfigureEvm,
@@ -60,8 +60,8 @@ use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
 /// Maximum number of consecutive rounds that execute stale prewarm results again.
 const MAX_REFRESH_ROUNDS: usize = 4;
 
-/// Number of transactions ahead of block execution that refreshing checks after block execution
-/// published actual writes.
+/// Bound both the length of an ordered early refresh and the lookahead after block execution
+/// publishes actual writes.
 const REFRESH_WINDOW: usize = 64;
 
 /// How often refreshing checks whether block execution published actual writes.
@@ -179,8 +179,13 @@ where
 
             let mut tx_count = 0usize;
             let state_root_hint_stream = state_root_hint_stream.as_ref();
-            // Transactions to execute again when their results become stale.
-            let mut refresh_txs = Vec::new();
+            // Only retain transactions for reuse. Index by dispatch order so skipped transactions
+            // cannot leave a gap in an early refresh window.
+            let mut slots = Vec::new();
+            if ctx.prewarm_results.is_some() {
+                slots.resize_with(ctx.env.transaction_count, RefreshSlot::new);
+            }
+            let slots = &slots;
             {
                 let pool = WorkerStatefulPool::new(pool);
                 let pool = &pool;
@@ -199,9 +204,10 @@ where
                             continue;
                         }
 
+                        let position = tx_count;
                         tx_count += 1;
-                        if ctx.prewarm_results.is_some() {
-                            refresh_txs.push((index, tx.clone()));
+                        if let Some(slot) = slots.get(position) {
+                            slot.tx.get_or_init(|| (index, tx.clone()));
                         }
                         // Seed results before queueing, so that they are ready as soon as possible.
                         let seeded = if let Some(results) = &ctx.prewarm_results &&
@@ -231,6 +237,9 @@ where
                                 seeded,
                                 state_root_hint_stream,
                             );
+                            if let Some(results) = &ctx.prewarm_results {
+                                Self::refresh_ready(ctx, pool, results, slots, position);
+                            }
                         });
                     }
 
@@ -245,12 +254,36 @@ where
                 });
 
                 if let Some(results) = &ctx.prewarm_results {
-                    Self::refresh_results(ctx, pool, results, &refresh_txs);
+                    // Cross-window dependencies and actual writes can invalidate early retries.
+                    Self::refresh_results(ctx, pool, results, &slots[..tx_count.min(slots.len())]);
                 }
             }
 
             let _ = actions_tx
                 .send(PrewarmTaskEvent::FinishedTxExecution { executed_transactions: tx_count });
+        });
+    }
+
+    /// Refreshes the completed prefix of this window in order, before unrelated jobs finish.
+    fn refresh_ready<Tx>(
+        ctx: &PrewarmContext<N, P, Evm>,
+        pool: &WorkerStatefulPool,
+        results: &PrewarmResults<EvmTypesFor<Evm>>,
+        slots: &[RefreshSlot<Tx>],
+        position: usize,
+    ) where
+        Tx: ExecutableTxFor<Evm> + Clone,
+    {
+        RefreshSlot::advance(slots, position, |index, tx| {
+            // Leave distant transactions to the normal pass so their retries don't displace
+            // first attempts while other predictions are still changing.
+            let ahead = index.saturating_sub(ctx.executed_tx_index.load(Ordering::Relaxed));
+            if (1..=REFRESH_WINDOW).contains(&ahead) &&
+                !ctx.should_stop() &&
+                results.needs_refresh(index)
+            {
+                Self::transact_worker(ctx, pool, index, tx.clone(), None, None);
+            }
         });
     }
 
@@ -265,7 +298,7 @@ where
         ctx: &PrewarmContext<N, P, Evm>,
         pool: &WorkerStatefulPool,
         results: &PrewarmResults<EvmTypesFor<Evm>>,
-        txs: &[(usize, Tx)],
+        txs: &[RefreshSlot<Tx>],
     ) where
         Tx: ExecutableTxFor<Evm> + Clone + Send + Sync,
     {
@@ -277,7 +310,8 @@ where
             let generation = results.predicted().generation();
             // Skip the transaction block execution is executing and the one it reaches next.
             let next = ctx.executed_tx_index.load(Ordering::Relaxed) + 1;
-            let start = txs.partition_point(|(index, _)| *index <= next);
+            let start =
+                txs.partition_point(|slot| slot.tx.get().is_some_and(|(index, _)| *index <= next));
             if start == txs.len() {
                 break
             }
@@ -285,6 +319,7 @@ where
             // Checking is cheap, so only stale transactions are handed to the pool.
             let stale = window
                 .iter()
+                .filter_map(|slot| slot.tx.get())
                 .filter(|(index, _)| results.needs_refresh(*index))
                 .collect::<Vec<_>>();
             let refreshed = !stale.is_empty();
@@ -719,6 +754,33 @@ where
     }
 }
 
+/// Retains a dispatched transaction for refreshes. Within each window the first execution and
+/// the previous slot's refresh each signal once. Whichever finishes second checks this result,
+/// without parking a worker or racing another refresh of the same transaction.
+struct RefreshSlot<Tx> {
+    tx: OnceLock<(usize, Tx)>,
+    signalled: AtomicBool,
+}
+
+impl<Tx> RefreshSlot<Tx> {
+    const fn new() -> Self {
+        Self { tx: OnceLock::new(), signalled: AtomicBool::new(false) }
+    }
+
+    fn advance(slots: &[Self], position: usize, mut check: impl FnMut(usize, &Tx)) {
+        let remaining = REFRESH_WINDOW - position % REFRESH_WINDOW;
+        for (i, slot) in slots.iter().enumerate().skip(position).take(remaining) {
+            // The first slot has no predecessor. Acquire the other worker's published writes
+            // before checking this transaction and release ours to the next worker.
+            if !i.is_multiple_of(REFRESH_WINDOW) && !slot.signalled.swap(true, Ordering::AcqRel) {
+                break
+            }
+            let Some((index, tx)) = slot.tx.get() else { break };
+            check(*index, tx);
+        }
+    }
+}
+
 /// Context required by tx execution tasks.
 #[derive(Debug, Clone)]
 pub struct PrewarmContext<N, P, Evm>
@@ -1040,7 +1102,7 @@ pub struct PrewarmMetrics {
 mod tests {
 
     use super::*;
-    use crate::tree::payload_processor::{CacheTaskHandle, PayloadHandle};
+    use crate::tree::payload_processor::{reuse::ReuseMiss, CacheTaskHandle, PayloadHandle};
     use alloy_consensus::{transaction::Recovered, TxLegacy};
     use alloy_eips::eip7702::constants::EIP7702_CLEARED_DELEGATION;
     use alloy_primitives::{Address, Signature, TxKind, B256, U256};
@@ -1161,6 +1223,127 @@ mod tests {
         let state = prewarm(Address::repeat_byte(0xb));
         assert!(state.account_changes().any(|a| a.address == Address::repeat_byte(0xb)));
         assert!(!state.account_changes().any(|a| a.address == Address::repeat_byte(0xa)));
+    }
+
+    #[reth_concurrency::test]
+    fn refresh_windows_advance_independently_in_order() {
+        let slots = (0..2 * REFRESH_WINDOW + 1)
+            .map(|position| {
+                let slot = RefreshSlot::new();
+                slot.tx.get_or_init(|| (position + 5, position));
+                slot
+            })
+            .collect::<Vec<_>>();
+        let checked = [0; 3].map(AtomicUsize::new);
+        let finish = |position| {
+            RefreshSlot::advance(&slots, position, |index, &tx| {
+                assert_eq!(index, tx + 5);
+                assert_eq!(
+                    checked[tx / REFRESH_WINDOW].fetch_add(1, Ordering::Relaxed),
+                    tx % REFRESH_WINDOW
+                );
+            });
+        };
+        let pool = WorkerPool::new(4, "prewarm-test");
+        pool.in_place_scope(|scope| {
+            for position in 1..slots.len() {
+                let finish = &finish;
+                scope.spawn(move |_| finish(position));
+            }
+        });
+        // A straggler in one window never holds up another, even a partial final window.
+        assert_eq!(checked.each_ref().map(|n| n.load(Ordering::Relaxed)), [0, REFRESH_WINDOW, 1]);
+        finish(0);
+        assert_eq!(checked.map(|n| n.load(Ordering::Relaxed)), [REFRESH_WINDOW, REFRESH_WINDOW, 1]);
+    }
+
+    #[reth_concurrency::test]
+    fn refreshes_nonce_chain_before_unrelated_work_finishes() {
+        let caller = Address::repeat_byte(1);
+        let provider = MockEthProvider::default();
+        provider.enable_database_provider();
+        provider.add_header(B256::ZERO, Default::default());
+        provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
+        let mut ctx = test_prewarm_context(
+            SavedCache::new(B256::ZERO, crate::tree::ExecutionCache::new(1_000)),
+            Gauge::noop(),
+        );
+        ctx.provider = OverlayStateProviderFactory::new(
+            provider,
+            OverlayManager::default().overlay_builder(B256::ZERO),
+        );
+        ctx.env.transaction_count = 5;
+        let results = Arc::new(PrewarmResults::new(ctx.env.transaction_count));
+        ctx.prewarm_results = Some(Arc::clone(&results));
+        let slots = (0..ctx.env.transaction_count)
+            .map(|index| {
+                let slot = RefreshSlot::new();
+                let tx = Recovered::new_unchecked(
+                    TransactionSigned::new_unhashed(
+                        TxLegacy {
+                            nonce: u64::try_from(index).unwrap(),
+                            gas_limit: 21_000,
+                            to: TxKind::Call(Address::repeat_byte(2)),
+                            ..Default::default()
+                        }
+                        .into(),
+                        Signature::test_signature(),
+                    ),
+                    caller,
+                );
+                slot.tx.get_or_init(|| {
+                    (
+                        index,
+                        WithTxEnv { tx_env: ctx.evm_config.tx_env(tx.clone()), tx: Arc::new(tx) },
+                    )
+                });
+                slot
+            })
+            .collect::<Vec<_>>();
+        let pool = WorkerStatefulPool::new(Arc::new(WorkerPool::new(3, "prewarm-test")));
+        let finish = |index: usize| {
+            let (_, tx) = slots[index].tx.get().unwrap();
+            PrewarmCacheTask::transact_worker(&ctx, &pool, index, tx.clone(), None, None);
+            PrewarmCacheTask::refresh_ready(&ctx, &pool, &results, &slots, index);
+        };
+        // Force nonces 1..3 to speculate before the caller's first write.
+        pool.in_place_scope(|s| {
+            for index in 1..4 {
+                let finish = &finish;
+                s.spawn(move |_| finish(index));
+            }
+        });
+        let mut evm = ctx.evm_config.evm_with_env(EmptyDB::default(), ctx.env.evm_env.clone());
+        assert!(matches!(
+            results.take_valid(1, evm.state_db_mut()).unwrap(),
+            Err(ReuseMiss::Stale)
+        ));
+        pool.install_fn(|| finish(0));
+        // Even a refreshed result cannot be reused if its predicted input didn't materialize.
+        assert!(matches!(
+            results.take_valid(3, evm.state_db_mut()).unwrap(),
+            Err(ReuseMiss::Stale)
+        ));
+        // No global refresh pass, and the last job has not even started.
+        let mut reference =
+            ctx.evm_config.evm_with_env(EmptyDB::default(), ctx.env.evm_env.clone());
+        for slot in &slots[..4] {
+            let (index, tx) = slot.tx.get().unwrap();
+            let result = results.take_valid(*index, evm.state_db_mut()).unwrap().unwrap();
+            evm.commit_state(&result.pending_state);
+            let expected = EvmInstance::transact_commit(&mut reference, &tx.tx_env).unwrap();
+            assert_eq!(result.result.status, expected.status);
+            assert_eq!(result.result.logs, expected.logs);
+            assert_eq!(
+                evm.account_info(&caller).unwrap(),
+                reference.account_info(&caller).unwrap()
+            );
+        }
+        assert_eq!(evm.account_info(&caller).unwrap().unwrap().nonce, 4);
+        assert!(matches!(
+            results.take_valid(4, evm.state_db_mut()).unwrap(),
+            Err(ReuseMiss::Missing)
+        ));
     }
 
     #[reth_concurrency::test]
