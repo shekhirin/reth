@@ -10,8 +10,8 @@
 //!
 //! # Message Flow
 //!
-//! 1. [`ProofWorkerHandle::dispatch`] splits proof targets into storage and account jobs and queues
-//!    each job for the matching worker pool.
+//! 1. [`ProofWorkerHandle::dispatch_chunked`] splits targets independently for the account trie and
+//!    each storage trie and queues the resulting jobs on the matching worker pool.
 //! 2. A worker receives a job, runs the proof, and sends one [`ProofWorkerResult`] to the handle's
 //!    result channel.
 //! 3. The owner of the handle receives the results through [`ProofWorkerHandle::results`].
@@ -78,6 +78,45 @@ impl AvailabilitySheet {
             }
         }
         false
+    }
+
+    /// Split one trie's targets across this pool. A batch that already fits stays in its original
+    /// allocation. An explicit empty storage request is one root-only job, not an empty iterator.
+    fn chunks(
+        &self,
+        targets: Vec<ProofV2Target>,
+        chunk_size: usize,
+        kind: ProofWorkerKind,
+    ) -> impl Iterator<Item = Vec<ProofV2Target>> {
+        // Bound a single job even when all workers are busy, unless configured for larger chunks.
+        const MAX_TARGETS: usize = 300;
+
+        let len = targets.len();
+        let size = if len > MAX_TARGETS ||
+            (len >= chunk_size.saturating_mul(2) && self.has_multiple_idle())
+        {
+            match kind {
+                // An account leaf can require an entire storage root calculation. Keep these
+                // jobs small so one worker doesn't get all the expensive accounts.
+                ProofWorkerKind::Account => chunk_size,
+                // Extra jobs for one storage trie repeat the same upper branch proofs.
+                ProofWorkerKind::Storage => {
+                    len.div_ceil(self.flags.len()).min(MAX_TARGETS).max(chunk_size)
+                }
+            }
+        } else {
+            len
+        };
+
+        let mut remaining = Some(targets.into_iter());
+        std::iter::from_fn(move || {
+            let rest = remaining.as_mut()?;
+            if rest.len() > size {
+                Some(rest.by_ref().take(size).collect())
+            } else {
+                remaining.take().map(Iterator::collect)
+            }
+        })
     }
 
     /// Marks the given worker as idle.
@@ -255,20 +294,47 @@ impl ProofWorkerHandle {
     /// Fails once a worker pool has shut down, which only happens after its workers reported start
     /// failures on [`Self::results`].
     pub fn dispatch(&self, targets: MultiProofTargetsV2) -> Result<usize, ProofWorkersUnavailable> {
+        self.dispatch_chunked(targets, usize::MAX)
+    }
+
+    /// Like [`Self::dispatch`], but splits large proofs across the workers assigned to the block.
+    /// Each trie is chunked separately so an account never displaces slots from a storage job.
+    /// Account jobs use the configured `chunk_size` when split. Storage jobs may be larger to
+    /// avoid queuing more chunks than there are workers. The final chunk can be smaller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `chunk_size` is zero.
+    pub fn dispatch_chunked(
+        &self,
+        targets: MultiProofTargetsV2,
+        chunk_size: usize,
+    ) -> Result<usize, ProofWorkersUnavailable> {
+        assert!(chunk_size > 0, "chunk size must be non-zero");
         let MultiProofTargetsV2 { account_targets, storage_targets } = targets;
         let dispatched_at = Instant::now();
         let mut jobs = 0;
 
         for (hashed_address, targets) in storage_targets {
-            let job = StorageProofJob { hashed_address, targets, dispatched_at };
-            self.storage_work_tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
-            jobs += 1;
+            for targets in
+                self.storage_availability.chunks(targets, chunk_size, ProofWorkerKind::Storage)
+            {
+                let job = StorageProofJob { hashed_address, targets, dispatched_at };
+                self.storage_work_tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
+                jobs += 1;
+            }
         }
 
         if !account_targets.is_empty() {
-            let job = AccountProofJob { targets: account_targets, dispatched_at };
-            self.account_work_tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
-            jobs += 1;
+            for targets in self.account_availability.chunks(
+                account_targets,
+                chunk_size,
+                ProofWorkerKind::Account,
+            ) {
+                let job = AccountProofJob { targets, dispatched_at };
+                self.account_work_tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
+                jobs += 1;
+            }
         }
 
         Ok(jobs)
@@ -707,6 +773,7 @@ mod tests {
     use reth_chainspec::ChainSpec;
     use reth_concurrency::sync::channel::{bounded, RecvTimeoutError};
     use reth_provider::test_utils::create_test_provider_factory_with_chain_spec;
+    use reth_trie::ProofV2TargetParent;
     use std::sync::Arc;
 
     fn test_ctx<Factory>(factory: Factory) -> ProofTaskCtx<Factory> {
@@ -880,5 +947,45 @@ mod tests {
             RecvTimeoutError::Disconnected
         );
         drop(factory);
+    }
+
+    #[reth_concurrency::test]
+    fn chunking_splits_storage_by_capacity_and_preserves_parents() {
+        let workers = AvailabilitySheet::new(3);
+        let targets = (0..32u8)
+            .map(|i| {
+                ProofV2Target::new(B256::repeat_byte(i))
+                    .with_parent(ProofV2TargetParent::new(usize::from(i)))
+            })
+            .collect::<Vec<_>>();
+        workers.mark_idle(0);
+        assert_eq!(workers.chunks(targets.clone(), 5, ProofWorkerKind::Storage).count(), 1);
+        workers.mark_idle(1);
+        assert_eq!(workers.chunks(targets[..9].to_vec(), 5, ProofWorkerKind::Storage).count(), 1);
+        let chunks =
+            workers.chunks(targets.clone(), 5, ProofWorkerKind::Storage).collect::<Vec<_>>();
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [11, 11, 10]);
+        assert!(chunks
+            .into_iter()
+            .flatten()
+            .zip(&targets)
+            .all(|(a, b)| a.key() == b.key() && a.parent == b.parent));
+        let accounts = workers.chunks(targets, 5, ProofWorkerKind::Account);
+        assert_eq!(accounts.map(|chunk| chunk.len()).collect::<Vec<_>>(), [5, 5, 5, 5, 5, 5, 2]);
+    }
+
+    #[reth_concurrency::test]
+    fn chunking_keeps_root_requests_and_bounds_large_jobs_even_when_busy() {
+        let worker = AvailabilitySheet::new(1);
+        let lengths = |len, size| {
+            worker
+                .chunks(vec![ProofV2Target::new(B256::ZERO); len], size, ProofWorkerKind::Storage)
+                .map(|chunk| chunk.len())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lengths(0, 5), [0]);
+        assert_eq!(lengths(301, 5), [300, 1]);
+        assert_eq!(lengths(401, 400), [400, 1]);
+        assert_eq!(lengths(401, usize::MAX), [401]);
     }
 }

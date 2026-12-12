@@ -53,11 +53,11 @@ use tracing::{debug, debug_span, error, instrument, trace_span};
 ///    receive order. `HashedState` supplies changed values; `PrefetchProofs` supplies
 ///    [`LeafUpdate::Touched`] hints that must not overwrite changed values. The task buffers these
 ///    leaf updates before applying them in batches.
-/// 2. **Proof workers:** blinded paths become [`MultiProofTargetsV2`] chunks, which
-///    [`ProofWorkerHandle::dispatch`] splits into independent account and per-address storage jobs.
-///    The task coalesces the [`ProofWorkerResult`]s returned through
-///    [`ProofWorkerHandle::results`], reveals account proofs locally, and queues storage proofs on
-///    the corresponding address' [`StorageTrieState`].
+/// 2. **Proof workers:** blinded paths become [`MultiProofTargetsV2`], which
+///    [`ProofWorkerHandle::dispatch_chunked`] splits independently for each trie. The task
+///    coalesces the [`ProofWorkerResult`]s returned through [`ProofWorkerHandle::results`], reveals
+///    account proofs locally, and queues storage proofs on the corresponding address'
+///    [`StorageTrieState`].
 /// 3. **Storage jobs:** [`Self::spawn_storage_jobs`] moves each [`StorageTrieWork`] into a rayon
 ///    closure. A pass reveals queued proofs, applies unblocked leaves, and hashes the storage trie
 ///    once its pending leaves are drained. It sends [`StorageJobMessage::Done`] via
@@ -138,13 +138,8 @@ pub(super) struct SparseTrieCacheTask<A = ArenaParallelSparseTrie, S = ArenaPara
     /// Handle to the proof worker pools (storage and account).
     proof_worker_handle: ProofWorkerHandle,
 
-    /// The size of proof targets chunk to spawn in one calculation.
-    /// If None, chunking is disabled and all targets are processed in a single proof.
+    /// Minimum chunk size used when splitting a trie's proof targets across workers.
     chunk_size: usize,
-    /// If this number is exceeded and chunking is enabled, then this will override whether or not
-    /// there are any active workers and force chunking across workers. This is to prevent tasks
-    /// which are very long from hitting a single worker.
-    max_targets_for_chunking: usize,
 
     /// Account trie updates.
     account_updates: B256Map<LeafUpdate>,
@@ -257,7 +252,6 @@ where
             parent_state_root,
             new_epoch,
             chunk_size,
-            max_targets_for_chunking: DEFAULT_MAX_TARGETS_FOR_CHUNKING,
             account_updates: Default::default(),
             new_account_updates: Default::default(),
             new_storage_updates: Default::default(),
@@ -1126,36 +1120,12 @@ where
         }
 
         let _span = trace_span!("dispatch_pending_targets").entered();
-        let (targets, chunking_length) = self.pending_targets.take();
-        let mut dispatch_error = None;
-        dispatch_with_chunking(
-            targets,
-            chunking_length,
-            self.chunk_size,
-            self.max_targets_for_chunking,
-            self.proof_worker_handle.has_multiple_idle_account_workers(),
-            self.proof_worker_handle.has_multiple_idle_storage_workers(),
-            MultiProofTargetsV2::chunks,
-            |proof_targets| {
-                if dispatch_error.is_some() {
-                    return;
-                }
-
-                // A chunk becomes several jobs, and an address whose slots span chunks gets one
-                // storage job per chunk. Every job returns its own result.
-                match self.proof_worker_handle.dispatch(proof_targets) {
-                    Ok(jobs) => self.in_flight_proof_jobs += jobs,
-                    Err(e) => {
-                        error!("failed to dispatch proofs: {e}");
-                        dispatch_error = Some(StateRootTaskError::Other(Box::new(e)));
-                    }
-                }
-            },
-        );
-
-        if let Some(error) = dispatch_error {
-            return Err(error)
-        }
+        let targets = self.pending_targets.take();
+        self.in_flight_proof_jobs +=
+            self.proof_worker_handle.dispatch_chunked(targets, self.chunk_size).map_err(|e| {
+                error!("failed to dispatch proofs: {e}");
+                StateRootTaskError::Other(Box::new(e))
+            })?;
 
         Ok(())
     }
@@ -1545,10 +1515,6 @@ pub(super) struct SparseTrieTaskMetrics {
     pub(super) sparse_trie_retained_storage_tries: Gauge,
 }
 
-/// The default max targets, for limiting the number of account and storage proof targets to be
-/// fetched by a single worker. If exceeded, chunking is forced regardless of worker availability.
-const DEFAULT_MAX_TARGETS_FOR_CHUNKING: usize = 300;
-
 /// Start proof fetching while the first state-update batch is still arriving.
 const INITIAL_UPDATE_BATCH_SIZE: usize = 64;
 
@@ -1556,36 +1522,6 @@ const INITIAL_UPDATE_BATCH_SIZE: usize = 64;
 /// leaf updates to apply - runs on the sparse trie task itself, because handing the tries to
 /// another thread and waiting for them to come back costs more than the work.
 const INLINE_STORAGE_WORK_UNITS: usize = 16;
-
-/// Dispatches work items as a single unit or in chunks based on target size and worker
-/// availability.
-#[expect(clippy::too_many_arguments)]
-fn dispatch_with_chunking<T, I>(
-    items: T,
-    chunking_len: usize,
-    chunk_size: usize,
-    max_targets_for_chunking: usize,
-    has_multiple_idle_account_workers: bool,
-    has_multiple_idle_storage_workers: bool,
-    chunker: impl FnOnce(T, usize) -> I,
-    mut dispatch: impl FnMut(T),
-) where
-    I: IntoIterator<Item = T>,
-{
-    let has_full_chunks = chunking_len >= chunk_size.saturating_mul(2);
-    let should_chunk = chunking_len > max_targets_for_chunking ||
-        (has_full_chunks &&
-            (has_multiple_idle_account_workers || has_multiple_idle_storage_workers));
-
-    if should_chunk && chunking_len > chunk_size {
-        for chunk in chunker(items, chunk_size) {
-            dispatch(chunk);
-        }
-        return;
-    }
-
-    dispatch(items);
-}
 
 /// RLP-encodes the account as a [`TrieAccount`] leaf value, or returns empty for deletions.
 ///
@@ -1629,8 +1565,8 @@ impl PendingTargets {
     }
 
     /// Takes the pending targets, replacing with empty defaults.
-    fn take(&mut self) -> (MultiProofTargetsV2, usize) {
-        (std::mem::take(&mut self.targets), std::mem::take(&mut self.len))
+    fn take(&mut self) -> MultiProofTargetsV2 {
+        std::mem::take(self).targets
     }
 
     /// Adds a target to the account targets.
@@ -2002,7 +1938,7 @@ mod tests {
 
         task.on_storage_trie_returned(StorageTrieJobDone { address, work, output }).unwrap();
         // Deliver the requested parent proof directly so the interleaving is deterministic.
-        let (targets, _) = task.pending_targets.take();
+        let targets = task.pending_targets.take();
         assert_eq!(targets.storage_targets[&address].len(), 4);
         task.on_proofs(DecodedMultiProofV2 {
             storage_proofs: B256Map::from_iter([(address, vec![parent_leaf.clone()])]),
@@ -2628,6 +2564,28 @@ mod tests {
                 (sibling, U256::from(2)),
             ])
         );
+
+        drop(updates_tx);
+        drop(task);
+        drain_sparse_trie_tasks(&runtime);
+    }
+
+    #[reth_concurrency::test]
+    fn last_account_in_chunk_does_not_request_an_extra_storage_root() {
+        let runtime = Runtime::test();
+        let (mut task, updates_tx, _cancel_guard) = test_task(&runtime, SparseStateTrie::default());
+        task.chunk_size = 5;
+        // Force chunking regardless of worker startup. The last account fills the final chunk
+        // exactly: its slot needs a storage proof but not a separate root-only job.
+        for i in 1..=305u64 {
+            task.pending_targets.push_account_target(ProofV2Target::new(B256::from(U256::from(i))));
+        }
+        task.pending_targets.extend_storage_targets(
+            &B256::from(U256::from(305)),
+            vec![ProofV2Target::new(B256::ZERO)],
+        );
+        task.dispatch_pending_targets().unwrap();
+        assert_eq!(task.in_flight_proof_jobs, 61 + 1);
 
         drop(updates_tx);
         drop(task);
