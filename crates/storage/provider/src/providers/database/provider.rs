@@ -809,8 +809,10 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 if !merged_hashed_state.is_empty() {
                     self.write_hashed_state(&merged_hashed_state)?;
                     // Overlap writeback of the state pages with the remaining trie updates.
-                    if state_trie_blocks.len() > 1 &&
-                        let Some(writeback) = self.tx_ref().writeback_task()
+                    if should_start_writeback(
+                        state_trie_blocks.len(),
+                        state_trie_masking_blocks.len(),
+                    ) && let Some(writeback) = self.tx_ref().writeback_task()
                     {
                         let result = &mut writeback_result;
                         let parent = &span;
@@ -1025,6 +1027,12 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         }
         Ok(())
     }
+}
+
+/// Start writeback only when the state batch spans a whole masking window.
+/// Smaller batches benefit more from keeping the device available for foreground reads.
+const fn should_start_writeback(batch: usize, masked: usize) -> bool {
+    masked != 0 && batch > 1 && batch >= masked
 }
 
 /// For a given key, unwind all history shards that contain block numbers at or above the given
@@ -5073,6 +5081,15 @@ mod tests {
         assert_eq!(storage_entries2.len(), 0, "Storage address2 should be empty after removal");
 
         provider_rw.commit().unwrap();
+    }
+
+    #[test]
+    fn writeback_requires_a_full_masking_window() {
+        assert!(!should_start_writeback(32, 0));
+        assert!(!should_start_writeback(1, 1));
+        assert!(!should_start_writeback(29, 30));
+        assert!(should_start_writeback(30, 30));
+        assert!(should_start_writeback(31, 30));
     }
 
     #[test]
