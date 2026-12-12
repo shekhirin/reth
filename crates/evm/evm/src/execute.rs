@@ -117,6 +117,14 @@ pub trait Evm {
     /// Accepts detached changes after a tracing callback has consumed the pre-state.
     fn commit_state(&mut self, state: &evm2::evm::PendingState);
 
+    /// Returns the complete overlay of accepted writes since the parent, if it is available.
+    ///
+    /// A slot not shadowed by the overlay must still have its parent value. Implementations
+    /// with other sources of state or required read side effects must return `None`.
+    fn block_state_cache(&self) -> Option<&evm2::evm::Cache> {
+        None
+    }
+
     /// Takes cached reads and accepted writes for a caller that continues using its database.
     fn take_state_cache(&mut self) -> evm2::evm::Cache;
 
@@ -214,6 +222,12 @@ impl<'a, T: evm2::EvmTypes<Tx: Typed2718>> Evm for evm2::Evm<'a, T> {
 
     fn commit_state(&mut self, state: &evm2::evm::PendingState) {
         self.overlay_db_mut().commit_pending(state);
+    }
+
+    fn block_state_cache(&self) -> Option<&evm2::evm::Cache> {
+        let overlay = self.overlay_db();
+        (overlay.bal_context.bal().is_none() && !overlay.bal_context.has_builder())
+            .then_some(&overlay.cache)
     }
 
     fn take_state_cache(&mut self) -> evm2::evm::Cache {

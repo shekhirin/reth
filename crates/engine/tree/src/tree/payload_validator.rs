@@ -149,8 +149,8 @@ use reth_engine_primitives::{
 use reth_errors::{BlockExecutionError, BlockValidationError, ProviderResult};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, BlockExecutor,
-    BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _,
-    EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
+    BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, EvmEnvFor,
+    EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
 };
 use reth_execution_cache::{CacheFillMode, CacheStats};
 use reth_execution_types::DecodedEvmBal;
@@ -1427,7 +1427,7 @@ where
     ) -> Result<Result<(), ReuseMiss>, BlockExecutionError> {
         executor.validate_transaction_gas_limit(tx.gas_limit())?;
         let result = match results
-            .take_valid(index, executor.evm_mut().state_db_mut())
+            .take_valid_for_block(index, executor.evm_mut())
             .map_err(BlockExecutionError::other)?
         {
             Ok(result) => result,

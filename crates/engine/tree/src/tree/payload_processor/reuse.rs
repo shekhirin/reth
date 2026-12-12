@@ -29,7 +29,8 @@ use derive_where::derive_where;
 use evm2::{
     bytecode::Bytecode,
     evm::{
-        AccountChanges, AccountInfo, Database, Db, DbResult, DynDatabase, PendingState, StorageSlot,
+        AccountChanges, AccountInfo, Cache, Database, Db, DbResult, DynDatabase, PendingState,
+        StorageSlot,
     },
     interpreter::{op, InstrStop, Interpreter, Message, MessageKind, MessageResult},
     utils::WordExt,
@@ -40,6 +41,7 @@ use reth_concurrency::sync::{
     dashmap::DashMap,
     parking_lot::{Mutex, RwLock},
 };
+use reth_evm::Evm;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// Balances above this are compared exactly, so that applying balance changes cannot overflow.
@@ -211,15 +213,51 @@ impl<T: EvmTypes> PrewarmResults<T> {
         !reads.matches(&self.predicted, index)
     }
 
-    /// Takes the prewarm result of the transaction at `index` if it is ready and its reads match
-    /// `db`.
+    /// Takes a ready result validated against the current block's accepted writes.
     ///
-    /// The returned result has its balance changes applied to the current balances. Stale results,
-    /// and results whose reads fail, stay in their slot unchanged and are freed with `self`.
+    /// Transaction prewarming and execution use the same parent provider. A non-predicted
+    /// storage read therefore only needs to check the overlay. Pool seeds still re-read
+    /// every key because they were obtained outside this block's prewarm task.
+    pub(crate) fn take_valid_for_block(
+        &self,
+        index: usize,
+        evm: &mut impl Evm,
+    ) -> Result<Result<TxResultWithState<T>, ReuseMiss>, evm2::DatabaseError> {
+        self.take_validated(index, |tx| {
+            if tx.credit.is_none() &&
+                let Some(cache) = evm.block_state_cache()
+            {
+                for read in &tx.reads.storage {
+                    match read.matches_overlay(cache) {
+                        Some(true) => {}
+                        Some(false) => return Ok(None),
+                        None => return tx.validate(evm.state_db_mut()),
+                    }
+                }
+                return tx.validate_accounts(evm.state_db_mut())
+            }
+            tx.validate(evm.state_db_mut())
+        })
+    }
+
+    /// Checks the entire read set against an independent database, including its parent state.
+    #[cfg(test)]
     pub(crate) fn take_valid<DB: DynDatabase + ?Sized>(
         &self,
         index: usize,
         db: &mut DB,
+    ) -> Result<Result<TxResultWithState<T>, ReuseMiss>, evm2::DatabaseError> {
+        self.take_validated(index, |tx| tx.validate(db))
+    }
+
+    /// Takes the result at `index` only if the supplied read-set check succeeds.
+    ///
+    /// The returned result has its balance changes applied to the current balances. Stale results,
+    /// and results whose reads fail, stay in their slot unchanged and are freed with `self`.
+    fn take_validated(
+        &self,
+        index: usize,
+        validate: impl FnOnce(&mut PrewarmedTx<T>) -> DbResult<Option<bool>>,
     ) -> Result<Result<TxResultWithState<T>, ReuseMiss>, evm2::DatabaseError> {
         let Some(slot) = self.slots.get(index) else { return Ok(Err(ReuseMiss::Missing)) };
         let mut slot = slot.lock();
@@ -234,7 +272,7 @@ impl<T: EvmTypes> PrewarmResults<T> {
                 return Ok(Err(ReuseMiss::Missing))
             }
         };
-        let rebased = match tx.validate(db) {
+        let rebased = match validate(&mut tx) {
             Ok(Some(rebased)) => rebased,
             result => {
                 *slot = ResultSlot::Ready(tx);
@@ -284,6 +322,14 @@ impl<T: EvmTypes> PrewarmedTx<T> {
                 return Ok(None)
             }
         }
+        self.validate_accounts(db)
+    }
+
+    /// Validates all accounts, then rebases balances after the storage checks have passed.
+    fn validate_accounts<DB: DynDatabase + ?Sized>(
+        &mut self,
+        db: &mut DB,
+    ) -> DbResult<Option<bool>> {
         let mut rebased = Vec::new();
         for read in &self.reads.accounts {
             let current = db.get_account(&read.address)?;
@@ -418,6 +464,25 @@ struct StorageRead {
     value: U256,
     /// Whether the slot was read from the predicted state.
     predicted: bool,
+}
+
+impl StorageRead {
+    /// Checks accepted writes in the same order as evm2's cache. A predicted read with no
+    /// corresponding write needs the original database check.
+    fn matches_overlay(&self, cache: &Cache) -> Option<bool> {
+        if let Some(storage) = cache.storage.get(&self.address) {
+            if let Some(value) = storage.slots.get(&self.slot) {
+                return Some(*value == self.value)
+            }
+            if storage.wiped {
+                return Some(self.value.is_zero())
+            }
+        }
+        if cache.accounts.get(&self.address).is_some_and(Option::is_none) {
+            return Some(self.value.is_zero())
+        }
+        (!self.predicted).then_some(true)
+    }
 }
 
 /// Database reads of a speculative transaction execution.
@@ -1110,7 +1175,7 @@ mod tests {
     };
     use reth_errors::ProviderError;
     use reth_ethereum_primitives::{Receipt, Transaction, TransactionSigned};
-    use reth_evm::{BlockExecutor, BlockExecutorFactory, ConfigureEvm, Evm, EvmFor};
+    use reth_evm::{BlockExecutor, BlockExecutorFactory, ConfigureEvm, EvmFor};
     use reth_evm_ethereum::{EthBlockExecutionCtx, EthEvmConfig, EthEvmEnv};
     use reth_trie_common::bundle_state::BundleState;
 
@@ -1374,7 +1439,7 @@ mod tests {
         let mut changes = Vec::new();
         for (index, tx) in txs.iter().enumerate() {
             let outcome = if let Some(prewarm) = prewarm.as_deref_mut() {
-                prewarm.results.take_valid(index, executor.evm_mut().state_db_mut()).unwrap()
+                prewarm.results.take_valid_for_block(index, executor.evm_mut()).unwrap()
             } else {
                 Err(ReuseMiss::Missing)
             };
@@ -1888,5 +1953,55 @@ mod tests {
         let mut balances = BalanceTracker { read_failed: true, ..Default::default() };
         let tx = tx(1, 0, NOOP, 0);
         assert!(reads.finish(&mut balances, SpeculativeTx::new(tx.signer(), tx.inner())).is_err());
+    }
+
+    #[reth_concurrency::test]
+    fn parent_storage_is_not_read_twice() {
+        let txs = [tx(1, 0, COUNTER, 1)];
+        let prewarm = Prewarm::new(&txs, &[0]);
+        let mut evm = EthEvmConfig::mainnet().evm_with_env(parent_state(), evm_env(false));
+        let result = prewarm.results.take_valid_for_block(0, &mut evm).unwrap().unwrap();
+        assert!(!evm.block_state_cache().unwrap().storage.contains_key(&COUNTER));
+        evm.commit_state(&result.pending_state);
+        assert_eq!(evm.state_db_mut().get_storage(&COUNTER, &U256::ZERO).unwrap(), U256::ONE);
+    }
+
+    #[reth_concurrency::test]
+    fn pool_seeds_still_validate_the_entire_parent() {
+        let txs = [tx(1, 0, COUNTER, 1)];
+        let seeds =
+            PoolSeeds::new(Arc::new(pool_results(&txs)), BENEFICIARY, BlockEnvFields::default());
+        let results = Results::new(1);
+        results.seed(0, txs[0].tx_hash(), &seeds).unwrap();
+        let mut different = parent_state();
+        different.insert_account_storage(&COUNTER, &U256::ZERO, &U256::ONE);
+        let mut evm = EthEvmConfig::mainnet().evm_with_env(different, evm_env(false));
+        assert_eq!(
+            results.take_valid_for_block(0, &mut evm).unwrap().map(drop),
+            Err(ReuseMiss::Stale)
+        );
+        evm.overlay_db_mut().bal_context.enable_bal_builder();
+        assert!(evm.block_state_cache().is_none());
+    }
+
+    #[test]
+    fn storage_comparison_respects_wipes_deletions_and_cached_writes() {
+        let mut read =
+            StorageRead { address: COUNTER, slot: U256::ZERO, value: U256::ONE, predicted: false };
+        let mut cache = Cache::default();
+        assert_eq!(read.matches_overlay(&cache), Some(true));
+        read.predicted = true;
+        assert_eq!(read.matches_overlay(&cache), None);
+        cache.storage.entry(COUNTER).or_default().wiped = true;
+        assert_eq!(read.matches_overlay(&cache), Some(false));
+        read.value = U256::ZERO;
+        assert_eq!(read.matches_overlay(&cache), Some(true));
+        cache.storage.entry(COUNTER).or_default().wiped = false;
+        cache.accounts.insert(COUNTER, None);
+        assert_eq!(read.matches_overlay(&cache), Some(true));
+        cache.storage.entry(COUNTER).or_default().slots.insert(U256::ZERO, U256::ONE);
+        assert_eq!(read.matches_overlay(&cache), Some(false));
+        read.value = U256::ONE;
+        assert_eq!(read.matches_overlay(&cache), Some(true));
     }
 }
