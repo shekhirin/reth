@@ -287,34 +287,42 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
     }
 }
 
-impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
-    /// Database operation that will update an existing row if a specified value already
-    /// exists in a table, and insert a new row if the specified value doesn't already exist
-    ///
-    /// For a DUPSORT table, `upsert` will not actually update-or-insert. If the key already exists,
-    /// it will append the value to the subkey, even if the subkeys are the same. So if you want
-    /// to properly upsert, you'll need to `seek_exact` & `delete_current` if the key+subkey was
-    /// found, before calling `upsert`.
-    fn upsert(&mut self, key: T::Key, value: &T::Value) -> Result<(), DatabaseError> {
+impl<T: Table> Cursor<RW, T> {
+    fn put_value(
+        &mut self,
+        key: T::Key,
+        value: &T::Value,
+        flags: WriteFlags,
+    ) -> Result<(), DatabaseError> {
         let key = key.encode();
         let value = compress_to_buf_or_ref!(self, value);
         self.execute_with_operation_metric(
             Operation::CursorUpsert,
             Some(value.unwrap_or(&self.buf).len()),
             |this| {
-                this.inner
-                    .put(key.as_ref(), value.unwrap_or(&this.buf), WriteFlags::UPSERT)
-                    .map_err(|e| {
-                        DatabaseWriteError {
-                            info: e.into(),
-                            operation: DatabaseWriteOperation::CursorUpsert,
-                            table_name: T::NAME,
-                            key: key.into_vec(),
-                        }
-                        .into()
-                    })
+                this.inner.put(key.as_ref(), value.unwrap_or(&this.buf), flags).map_err(|e| {
+                    DatabaseWriteError {
+                        info: e.into(),
+                        operation: DatabaseWriteOperation::CursorUpsert,
+                        table_name: T::NAME,
+                        key: key.into_vec(),
+                    }
+                    .into()
+                })
             },
         )
+    }
+}
+
+impl<T: Table> DbCursorRW<T> for Cursor<RW, T> {
+    /// Database operation that will update an existing row if a specified value already
+    /// exists in a table, and insert a new row if the specified value doesn't already exist
+    ///
+    /// For a DUPSORT table, `upsert` will not actually update-or-insert. If the key already exists,
+    /// it will append the value to the subkey, even if the subkeys are the same. So if you want
+    /// to properly upsert, use [`DbDupCursorRW::replace_current`] on an exact match.
+    fn upsert(&mut self, key: T::Key, value: &T::Value) -> Result<(), DatabaseError> {
+        self.put_value(key, value, WriteFlags::UPSERT)
     }
 
     fn insert(&mut self, key: T::Key, value: &T::Value) -> Result<(), DatabaseError> {
@@ -398,6 +406,10 @@ impl<T: DupSort> DbDupCursorRW<T> for Cursor<RW, T> {
             },
         )
     }
+
+    fn replace_current(&mut self, key: T::Key, value: &T::Value) -> Result<(), DatabaseError> {
+        self.put_value(key, value, WriteFlags::CURRENT)
+    }
 }
 
 #[cfg(test)]
@@ -410,7 +422,7 @@ mod tests {
     };
     use alloy_primitives::{Address, B256, U256};
     use reth_db_api::{
-        cursor::{DbCursorRO, DbDupCursorRW},
+        cursor::{DbCursorRO, DbDupCursorRO, DbDupCursorRW},
         models::{BlockNumberAddress, ClientVersion},
         table::TableImporter,
         transaction::{DbTx, DbTxMut},
@@ -516,5 +528,30 @@ mod tests {
             assert_eq!(copied_key, expected_key);
             assert_eq!(copied_value, expected_value);
         }
+    }
+
+    #[reth_concurrency::test]
+    fn replace_duplicate_preserves_neighbors_across_size_changes() {
+        let db = create_test_db();
+        let tx = db.tx_mut().unwrap();
+        let key = BlockNumberAddress((7, Address::ZERO));
+        let entry = |index, value| StorageEntry { key: B256::with_last_byte(index), value };
+        {
+            let mut cursor = tx.cursor_dup_write::<StorageChangeSets>().unwrap();
+            for i in 1..=3 {
+                cursor.append_dup(key, entry(i, U256::from(i))).unwrap();
+            }
+            for value in [U256::MAX, U256::from(7)] {
+                let current =
+                    cursor.seek_by_key_subkey(key, B256::with_last_byte(2)).unwrap().unwrap();
+                assert_eq!(current.key, B256::with_last_byte(2));
+                cursor.replace_current(key, &entry(2, value)).unwrap();
+                assert_eq!(cursor.first().unwrap(), Some((key, entry(1, U256::from(1)))));
+                assert_eq!(cursor.next().unwrap(), Some((key, entry(2, value))));
+                assert_eq!(cursor.next().unwrap(), Some((key, entry(3, U256::from(3)))));
+                assert_eq!(cursor.next().unwrap(), None);
+            }
+        }
+        tx.commit().unwrap();
     }
 }

@@ -284,18 +284,22 @@ where
         {
             num_entries += 1;
             let nibbles = A::StorageSubKey::from(*nibbles);
-            // Delete the old entry if it exists.
+            // A range seek can return the next subkey. Only replace exact matches.
             if self
                 .cursor
                 .seek_by_key_subkey(self.hashed_address, nibbles.clone())?
                 .as_ref()
                 .is_some_and(|e| *e.nibbles() == nibbles)
             {
-                self.cursor.delete_current()?;
-            }
-
-            // There is an updated version of this node, insert new entry.
-            if let Some(node) = maybe_updated {
+                if let Some(node) = maybe_updated {
+                    self.cursor.replace_current(
+                        self.hashed_address,
+                        &A::StorageValue::new(nibbles, node.clone()),
+                    )?;
+                } else {
+                    self.cursor.delete_current()?;
+                }
+            } else if let Some(node) = maybe_updated {
                 self.cursor
                     .upsert(self.hashed_address, &A::StorageValue::new(nibbles, node.clone()))?;
             }

@@ -147,6 +147,18 @@ pub trait DbDupCursorRW<T: DupSort> {
     ///
     /// This is efficient for pre-sorted data. If the data is not pre-sorted, use `insert`.
     fn append_dup(&mut self, key: T::Key, value: T::Value) -> Result<(), DatabaseError>;
+
+    /// Replaces only the duplicate at the current cursor position.
+    ///
+    /// The caller must first position the cursor on the exact key and subkey being updated.
+    /// Other duplicates are preserved. Reposition the cursor before the next operation.
+    fn replace_current(&mut self, key: T::Key, value: &T::Value) -> Result<(), DatabaseError>
+    where
+        Self: DbCursorRW<T>,
+    {
+        self.delete_current()?;
+        self.upsert(key, value)
+    }
 }
 
 /// Provides an iterator to `Cursor` when handling `Table`.
