@@ -47,14 +47,28 @@ where
         .kmerge_by(|(left_key, _), (right_key, _)| left_key < right_key)
         .peekable();
 
-    left_slices
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .enumerate()
-        .map(|(i, s)| s.iter().map(move |(k, v)| (i, k, v)))
-        .kmerge_by(|(i1, k1, _), (i2, k2, _)| (k1, i1) < (k2, i2))
-        .dedup_by(|(_, k1, _), (_, k2, _)| *k1 == *k2)
-        .filter_map(move |(_, key, value)| {
+    // A prioritized kmerge stores the priority in both the head and its iterator.
+    // Keep just one priority and the remaining slice per run instead.
+    let mut heap =
+        left_slices.into_iter().filter(|s| !s.is_empty()).enumerate().collect::<Vec<_>>();
+    for start in (0..heap.len() / 2).rev() {
+        sift_down(&mut heap, start);
+    }
+
+    let left_entries = core::iter::from_fn(move || {
+        let (_, run) = heap.first_mut()?;
+        let entry = run.split_off_first()?;
+        if run.is_empty() {
+            heap.swap_remove(0);
+        }
+        if heap.len() > 1 {
+            sift_down(&mut heap, 0);
+        }
+        Some(entry)
+    });
+
+    left_entries.dedup_by(|(left_key, _), (right_key, _)| left_key == right_key).filter_map(
+        move |(key, value)| {
             while let Some((right_key, _)) = right_entries.peek().copied() {
                 if right_key >= key {
                     break
@@ -81,7 +95,28 @@ where
             }
 
             Some((key.clone(), value.clone()))
-        })
+        },
+    )
+}
+
+/// Restore the min-heap after replacing one run. All runs are nonempty, and ties
+/// between heads go to the lowest input index.
+#[inline]
+fn sift_down<'a, K: Ord, V>(heap: &mut [(usize, &'a [(K, V)])], mut pos: usize) {
+    let key = |(i, run): (usize, &'a [(K, V)])| (&run[0].0, i);
+    let item = heap[pos];
+    while pos < heap.len() / 2 {
+        let mut child = 2 * pos + 1;
+        if child + 1 < heap.len() {
+            child += usize::from(key(heap[child + 1]) < key(heap[child]));
+        }
+        if key(item) <= key(heap[child]) {
+            break;
+        }
+        heap[pos] = heap[child];
+        pos = child;
+    }
+    heap[pos] = item;
 }
 
 /// Extend a sorted vector with another sorted vector using 2 pointer merge.
@@ -141,6 +176,7 @@ mod tests {
     use super::*;
     use alloc::rc::Rc;
     use core::cell::Cell;
+    use proptest::{collection::vec, prop_assert_eq, proptest};
 
     #[derive(Debug)]
     struct CloneCounter {
@@ -304,15 +340,41 @@ mod tests {
             (2, CloneCounter { value: 2, count: Rc::clone(&clone_count) }),
             (3, CloneCounter { value: 3, count: Rc::clone(&clone_count) }),
         ];
-        let mut result = kway_merge_disjoint_sorted(
-            [left.as_slice()],
-            core::iter::empty::<&[(i32, CloneCounter)]>(),
-        );
+        let duplicate = [(2, CloneCounter { value: 4, count: Rc::clone(&clone_count) })];
+        let mask = [(1, CloneCounter { value: 5, count: Rc::clone(&clone_count) })];
+        let mut result =
+            kway_merge_disjoint_sorted([left.as_slice(), duplicate.as_slice()], [mask.as_slice()]);
 
         assert_eq!(clone_count.get(), 0);
-        assert_eq!(result.next().map(|(key, _)| key), Some(1));
+        assert_eq!(result.next().map(|(key, value)| (key, value.value)), Some((2, 2)));
         assert_eq!(clone_count.get(), 1);
         drop(result);
         assert_eq!(clone_count.get(), 1);
+    }
+
+    proptest! {
+        #[test]
+        fn masked_merge_matches_stable_sort(
+            mut left in vec(vec((0u8..64, 0u8..4), 0..20), 0..20),
+            mut right in vec(vec((0u8..64, 0u8..4), 0..20), 0..20),
+        ) {
+            for run in left.iter_mut().chain(&mut right) {
+                run.sort_by_key(|&(key, _)| key);
+            }
+
+            let mut expected = left.iter().flatten().copied().collect::<Vec<_>>();
+            expected.sort_by_key(|&(key, _)| key);
+            expected.dedup_by_key(|(key, _)| *key);
+            expected.retain(|entry| {
+                !right.iter().flatten().any(|(key, _)| *key == entry.0) ||
+                    right.iter().flatten().any(|mask| mask == entry)
+            });
+
+            let actual = kway_merge_disjoint_sorted(
+                left.iter().map(Vec::as_slice),
+                right.iter().map(Vec::as_slice),
+            ).collect::<Vec<_>>();
+            prop_assert_eq!(actual, expected);
+        }
     }
 }
