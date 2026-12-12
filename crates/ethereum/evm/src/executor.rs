@@ -34,6 +34,9 @@ use reth_evm::{
 
 pub use evm2::block::ethereum::EthTransactionResultWithState;
 
+/// Limit speculative allocation for blocks with many transactions but few distinct accounts.
+const MAX_PREALLOCATED_ACCOUNTS: usize = 4096;
+
 /// Adapts a reth [`ReceiptBuilder`] to evm2's receipt builder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReceiptBuilderAdapter<R>(pub R);
@@ -171,6 +174,16 @@ where
     }
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
+        // Estimate a sender and recipient per transaction. Reserve here, not at construction:
+        // parallel BAL workers build executors but only the canonical executor runs pre-execution.
+        let target = self
+            .ctx
+            .tx_count_hint
+            .unwrap_or_default()
+            .saturating_mul(2)
+            .min(MAX_PREALLOCATED_ACCOUNTS);
+        let accounts = &mut self.inner.evm.overlay_db_mut().cache.accounts;
+        accounts.reserve(target.saturating_sub(accounts.len()));
         self.inner.apply_pre_execution_changes()
     }
 
@@ -781,6 +794,37 @@ mod tests {
             .into_signed(Signature::test_signature()),
         );
         Recovered::new_unchecked(tx, from)
+    }
+
+    #[test]
+    fn pre_execution_reserves_bounded_account_capacity() {
+        let factory = super::super::factory::EthBlockExecutorFactory::new(Arc::new(
+            ChainSpecBuilder::mainnet().berlin_activated().build(),
+        ));
+        let capacity = |hint| {
+            // Use block one: the test chain applies the DAO transition at genesis.
+            let EthBigBlockSegment { mut ctx, evm_env, .. } = segment(0, 1, B256::ZERO);
+            ctx.tx_count_hint = hint;
+            let env = EthEvmEnv::new(SpecId::BERLIN, evm_env.block, 1);
+            let mut evm = factory.evm_with_env(Db::new(TestDatabase::default()), env);
+            evm.overlay_db_mut().cache.accounts.insert(Address::ZERO, None);
+            let initial = evm.overlay_db().cache.accounts.capacity();
+            let mut executor = factory.create_executor(evm, ctx);
+            assert_eq!(executor.evm().overlay_db().cache.accounts.capacity(), initial);
+            executor.apply_pre_execution_changes().unwrap();
+            let accounts = &executor.evm().overlay_db().cache.accounts;
+            assert_eq!(accounts.get(&Address::ZERO), Some(&None));
+            (initial, accounts.capacity())
+        };
+
+        for hint in [None, Some(0)] {
+            let (initial, reserved) = capacity(hint);
+            assert_eq!(reserved, initial);
+        }
+        assert!(capacity(Some(128)).1 >= 256);
+        let capped = capacity(Some(MAX_PREALLOCATED_ACCOUNTS / 2)).1;
+        assert!(capped >= MAX_PREALLOCATED_ACCOUNTS);
+        assert_eq!(capacity(Some(MAX_PREALLOCATED_ACCOUNTS * 2)).1, capped);
     }
 
     #[test]
