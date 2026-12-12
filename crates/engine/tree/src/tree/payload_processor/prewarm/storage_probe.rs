@@ -4,6 +4,7 @@
 //! produces neither reusable results nor state root hints.
 
 use alloy_consensus::Transaction;
+use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_primitives::{Address, B256, U256};
 use evm2::{
     bytecode::Bytecode,
@@ -29,15 +30,21 @@ const MAX_PARENT_READS: usize = 256;
 /// Bound the number of attempts to look past unresolved calls and branching storage reads.
 const MAX_ROUNDS: usize = 3;
 
+/// Leave room for a second pass even when a call declares the entire block probe budget.
+pub(super) const PASS_GAS_LIMIT: u64 = MAX_TX_GAS_LIMIT_OSAKA / 2;
+
 /// Reserve every pass up front, so concurrent probes and retries share one block gas budget.
 /// Unused passes are not refunded when another worker wins the race.
 pub(super) fn reserve(tx: &impl Transaction, budget: &mut u64) -> Option<usize> {
-    if tx.gas_limit() < MIN_GAS || tx.input().len() < MIN_INPUT || tx.is_create() {
+    if !(MIN_GAS..=MAX_TX_GAS_LIMIT_OSAKA).contains(&tx.gas_limit()) ||
+        tx.input().len() < MIN_INPUT ||
+        tx.is_create()
+    {
         return None
     }
     let mut rounds = 0;
     while rounds < MAX_ROUNDS &&
-        let Some(remaining) = budget.checked_sub(tx.gas_limit())
+        let Some(remaining) = budget.checked_sub(tx.gas_limit().min(PASS_GAS_LIMIT))
     {
         *budget = remaining;
         rounds += 1;
@@ -203,7 +210,6 @@ impl Database for StorageProbe<'_> {
 mod tests {
     use super::*;
     use alloy_consensus::TxLegacy;
-    use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
     use alloy_primitives::{Bytes, TxKind};
     use evm2::evm::EmptyDB;
 
@@ -244,6 +250,11 @@ mod tests {
         assert_eq!(reserve(&tx, &mut budget), None);
         assert_eq!(budget, MAX_TX_GAS_LIMIT_OSAKA - 4 * MIN_GAS);
         tx.gas_limit = MAX_TX_GAS_LIMIT_OSAKA / 2;
+        budget = MAX_TX_GAS_LIMIT_OSAKA;
+        assert_eq!(reserve(&tx, &mut budget), Some(2));
+        assert_eq!(budget, 0);
+        assert_eq!(budget, 0);
+        tx.gas_limit = MAX_TX_GAS_LIMIT_OSAKA;
         budget = MAX_TX_GAS_LIMIT_OSAKA;
         assert_eq!(reserve(&tx, &mut budget), Some(2));
         assert_eq!(budget, 0);

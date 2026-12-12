@@ -28,7 +28,7 @@ use crate::{
     },
     FastInstant as Instant,
 };
-use alloy_consensus::transaction::TxHashRef;
+use alloy_consensus::{transaction::TxHashRef, Transaction};
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{eip4895::Withdrawal, eip7825::MAX_TX_GAS_LIMIT_OSAKA};
 use alloy_primitives::keccak256;
@@ -43,7 +43,7 @@ use reth_concurrency::sync::{
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, ConfigureEvm,
     Evm as EvmInstance, EvmEnv, EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, RecoveredTx,
-    SpecFor,
+    SpecFor, TransactionEnvMut,
 };
 use reth_metrics::Metrics;
 use reth_primitives_traits::NodePrimitives;
@@ -506,7 +506,12 @@ where
             return
         }
         let mut misses = Vec::new();
-        let (tx_env, _) = tx.into_parts();
+        let (mut tx_env, _) = tx.into_parts();
+        // Only the private copy used for discovery is capped. A partial trace can still
+        // provide keys to warm for the next pass and the unmodified transaction.
+        if tx_env.gas_limit() > storage_probe::PASS_GAS_LIMIT {
+            tx_env.inner_mut().set_gas_limit(storage_probe::PASS_GAS_LIMIT);
+        }
         let mut remaining = storage_probe::MAX_MISSES;
         for round in 0..rounds {
             misses.clear();
